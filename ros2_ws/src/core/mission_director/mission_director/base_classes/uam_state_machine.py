@@ -451,7 +451,7 @@ class UAMStateMachine(Node):
         next_state (str, optional): Next state to transition to after completion. Defaults to 'emergency'.
         state_number (int, optional): Manually specified state number. Defaults to 12.
     """
-    def state_move_arms_task_position(self, p_des: list, next_state='emergency', state_number: int=12):
+    def state_move_arms_task_position(self, p_des: list, next_state='emergency', transition: bool=False, state_number: int=12):
         self.handle_state(state_number=state_number)
 
         # Run once when the state is called for the first time.
@@ -480,7 +480,7 @@ class UAMStateMachine(Node):
         # State transition
         if not self.offboard and self.fcu_on and self.flying:
             self.transition_to_state('emergency')
-        elif (feedback_ready and error < self.tolerance) or self.input_state == 1:
+        elif (feedback_ready and error < self.tolerance) or self.input_state == 1 or transition:
             self.transition_to_state(new_state=next_state)
 
     """ Move arms by specifying joint velocities.
