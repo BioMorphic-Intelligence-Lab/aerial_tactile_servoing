@@ -58,7 +58,7 @@ def _build(context, *args, **kwargs):
                 {"fake_data": False},
                 {"verbose": False},
                 {"test_model_time": True},
-                {"backend": 'rknn'}, # Set to 'torch' on pc
+                {"backend": 'torch'}, # Set to 'torch' on pc
                 {"zero_when_no_contact": True},
                 {"ssim_dims": [320, 240]},
             ],

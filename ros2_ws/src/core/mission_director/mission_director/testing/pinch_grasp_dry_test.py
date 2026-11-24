@@ -162,8 +162,8 @@ class PinchGraspMission(TactileMissionDirector):
                 # Test: calculate the 
 
                 # Step 1: calculate 
-                v_c_cmd = np.zeros(self.n_arms*3)
-                p_BC = np.zeros(self.n_arms*3)
+                v_c_cmd = np.zeros((self.n_arms, 3))
+                p_BC = np.zeros((self.n_arms, 3))
                 R_CS_block = np.zeros((self.n_arms*3, self.n_arms*3))
                 R_BS_block = np.zeros((self.n_arms*3, self.n_arms*3))
                 for n in range(self.n_arms):
@@ -193,6 +193,9 @@ class PinchGraspMission(TactileMissionDirector):
                 angle = self.calculate_angle(direction, np.array([0.0, 1.0, 0.0]))
                 midpoint = (p_BC[0:3] + p_BC[3:6])/2.
                 self.get_logger().info(f"Dir between fingertips: [{direction[0]:.2f}, {direction[1]:.2f}, {direction[2]:.2f}], angle: {angle:.2f} rad/{angle*180./np.pi:.2f} deg, midpoint [{midpoint[0]:.2f}, {midpoint[1]:.2f}, {midpoint[2]:.2f}]", throttle_duration_sec=1.0)
+                
+                # Get contact face estimate
+
                 
                 # Invert rotation
                 R_SC_block = R_CS_block.T
