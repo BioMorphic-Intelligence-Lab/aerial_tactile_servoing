@@ -29,8 +29,23 @@ class PinchGraspMission(TactileMissionDirector):
         self.kp_force = 0.005
         self.squeeze_force_ref = 4.0
         self.approach_speed = 0.45
-        self.initial_angles = [(0., 0.), (0., 0.)]
-        self.dir = None
+
+        # Follower guidance field: attract to the grasp line, approach along it
+        self.k_lat = 2.0            # [1/s] attraction to the grasp line
+        self.v_app = 0.1            # [m/s] approach speed on the line
+        self.w = 0.02               # [m] lateral error scale at which approach is allowed
+        self.v_max = 0.15           # [m/s] speed cap, per arm
+        self.k_hold = 2.0           # [1/s] leader position hold
+        self.line_alpha = 0.1       # low-pass coefficient of the grasp line
+        self.follow_timeout = 15.0  # [s]
+        self.contact_loss_time = 0.2  # [s] leader contact-loss debounce
+
+        # Leader is the arm that touches first; the other arm follows
+        self.leader = 0
+        self.line_c = None          # grasp line: leader contact point...
+        self.line_n = None          # ...and inward contact normal (unit)
+        self.p_hold = None
+        self.lost_ticks = 0
 
         self.takeoff_altitude = self.get_parameter('im.takeoff_altitude').get_parameter_value().double_value
         self.pre_contact_arm_position = list(self.get_parameter('im.pre_contact_arm_position').get_parameter_value().double_array_value)
@@ -63,107 +78,54 @@ class PinchGraspMission(TactileMissionDirector):
                     self.get_logger().info("Transition by approach of center")
                     next_state="control_grasp"
                     transition = True
-                elif self.tactip_contact_[0] and not self.tactip_contact_[1]:
-                    self.get_logger().info("Transition by contact on 0")
-                    next_state="approach_grasp_0"
+                elif any(self.tactip_contact_):
+                    self.leader = 0 if self.tactip_contact_[0] else 1
+                    self.get_logger().info(f"Transition by contact on {self.leader}")
+                    next_state="approach_follow"
                     transition = True
-                    self.initial_angles[0] = (self.tactip_pose_[0].angular.x, self.tactip_pose_[0].angular.y)
-                elif not self.tactip_contact_[0] and self.tactip_contact_[1]:
-                    self.get_logger().info("Transition by contact on 1")
-                    next_state="approach_grasp_1"
-                    transition = True
-                    self.initial_angles[1] = (self.tactip_pose_[1].angular.x, self.tactip_pose_[1].angular.y)
                 else:
                     transition = False
                 self.state_move_arms_task_velocity(pdot_des=[0.0, -self.approach_speed, 0.0, 0.0, self.approach_speed, 0.0], transition=transition, next_state=next_state, state_number=25)
 
-            case "approach_grasp_0": # arm 0 is in contact
-                if all(self.tactip_contact_):
-                    next_state = "control_grasp"
-                    transition = True
-                    target_point = self.arm_task_positions_[1]
+            case "approach_follow":
+                # Leader holds position, follower converges to the leader's grasp line and approaches along it
+                l, f = self.leader, 1 - self.leader
+                if self.first_state_loop:
+                    self.line_c, self.line_n = self.contact_line(l)
+                    self.p_hold = self.arm_task_positions_[l].copy()
+                    self.lost_ticks = 0
+
+                if self.tactip_contact_[l]:
+                    self.lost_ticks = 0
+                    c, n = self.contact_line(l)
+                    self.line_c += self.line_alpha * (c - self.line_c)
+                    self.line_n += self.line_alpha * (n - self.line_n)
+                    self.line_n /= np.linalg.norm(self.line_n)
                 else:
-                    # Calculate the direction vector and have the other arm move to and along it:
-                    P_BC_0 = self.evaluate_P_BC(
-                        *self.servo_state.position[0:3], 
-                        np.deg2rad(self.tactip_pose_[0].angular.x), 
-                        np.deg2rad(self.tactip_pose_[0].angular.y), 
-                        self.tactip_pose_[0].linear.x/1000.,
-                        self.tactip_pose_[0].linear.y/1000.,
-                        self.tactip_pose_[0].linear.z/1000.)
-                    P_BC_1 = self.evaluate_P_BC(
-                        *self.servo_state.position[3:6], 
-                        np.deg2rad(self.tactip_pose_[1].angular.x), 
-                        np.deg2rad(self.tactip_pose_[1].angular.y), 
-                        self.tactip_pose_[1].linear.x/1000.,
-                        self.tactip_pose_[1].linear.y/1000.,
-                        self.tactip_pose_[1].linear.z/1000.)
+                    self.lost_ticks += 1  # keep the last line: the tactip pose is zero without contact
 
-                    R_BC_0 = P_BC_0[:3, :3]
-                    self.dir = R_BC_0 @ np.array([0.0, 0.0, -1.0])
+                v_f, e_perp = self.guidance_field(self.arm_task_positions_[f], self.line_c, self.line_n)
+                v_cmd = np.zeros(6)
+                v_cmd[l*3 : l*3+3] = self.saturate(self.k_hold * (self.p_hold - self.arm_task_positions_[l]))
+                v_cmd[f*3 : f*3+3] = v_f
+                self.publish_vcmd(v_cmd)
+                self.get_logger().info(f"[26] Distance to grasp line: {np.linalg.norm(e_perp)*1000:.1f} mm, normal: {np.round(self.line_n, 2)}", throttle_duration_sec=0.5)
 
-                    target_point, t = self.closest_point_on_line(A=P_BC_0[0:3,3], d=self.dir, P=P_BC_1[:3, 3])
-                    
-                    transition = False
-
-                self.state_move_arms_task_position(p_des=[*self.arm_task_positions_[0], *target_point], next_state="approach_grasp_0_1", transition=transition, state_number=26)
-
-            case "approach_grasp_0_1":
-                # Move arms along the direction until contact
-                if all(self.tactip_contact_):
+                next_state = "control_grasp"
+                transition = all(self.tactip_contact_)
+                elapsed = (datetime.datetime.now() - self.state_start_time).total_seconds()
+                if not transition and (self.lost_ticks > self.contact_loss_time * self.frequency or elapsed > self.follow_timeout):
+                    self.get_logger().warn("Leader lost contact or follow timed out, retrying approach")
+                    next_state = "approach_grasp"
                     transition = True
-                else:
-                    transition = False
-                self.state_move_arms_task_velocity(pdot_des=[0.0, 0.0, 0.0, *(-0.1*self.dir)], transition=transition, next_state="control_grasp", state_number=27)
-
-            case "approach_grasp_1": # arm 1 is in contact
-                if all(self.tactip_contact_):
-                    next_state = "control_grasp"
-                    transition = True
-                    self.get_logger().info("State approach_grasp_1 triggered transition because both tactips in contact.")
-                else:
-                    # Calculate the direction vector and have the other arm move to and along it:
-                    P_BC_0 = self.evaluate_P_BC(
-                        *self.servo_state.position[0:3], 
-                        np.deg2rad(self.tactip_pose_[0].angular.x), 
-                        np.deg2rad(self.tactip_pose_[0].angular.y), 
-                        self.tactip_pose_[0].linear.x/1000.,
-                        self.tactip_pose_[0].linear.y/1000.,
-                        self.tactip_pose_[0].linear.z/1000.)
-                    P_BC_1 = self.evaluate_P_BC(
-                        *self.servo_state.position[3:6], 
-                        np.deg2rad(self.tactip_pose_[1].angular.x), 
-                        np.deg2rad(self.tactip_pose_[1].angular.y), 
-                        self.tactip_pose_[1].linear.x/1000.,
-                        self.tactip_pose_[1].linear.y/1000.,
-                        self.tactip_pose_[1].linear.z/1000.)
-
-                    R_BC_1 = P_BC_1[:3, :3]
-                    self.dir = R_BC_1 @ np.array([0.0, 0.0, -1.0])
-
-                    target_point, t = self.closest_point_on_line(A=P_BC_1[0:3,3], d=self.dir, P=P_BC_0[:3, 3])
-                    
-                    transition = False
-
-                self.state_move_arms_task_position(p_des=[*target_point, *self.arm_task_positions_[1]], next_state="hold_1_1", transition=transition, state_number=28)
-
-            case "hold_1_1":
-                self.state_do_nothing(next_state="approach_grasp_1_1")
-
-            case "approach_grasp_1_1":
-                # Move arms along the direction until contact
-                if all(self.tactip_contact_):
-                    transition = True
-                else:
-                    transition = False
-                self.state_move_arms_task_velocity(pdot_des=[*(-0.3*self.dir), 0.0, 0.0, 0.0], transition=transition, next_state="control_grasp", state_number=29)
+                self.state_move_arms_task_velocity(pdot_des=v_cmd, transition=transition, next_state=next_state, state_number=26)
 
             case "control_grasp":
                 # Test: calculate the 
 
                 # Step 1: calculate 
-                v_c_cmd = np.zeros((self.n_arms, 3))
-                p_BC = np.zeros((self.n_arms, 3))
+                v_c_cmd = np.zeros(self.n_arms*3)
+                p_BC = np.zeros(self.n_arms*3)
                 R_CS_block = np.zeros((self.n_arms*3, self.n_arms*3))
                 R_BS_block = np.zeros((self.n_arms*3, self.n_arms*3))
                 for n in range(self.n_arms):
@@ -240,14 +202,25 @@ class PinchGraspMission(TactileMissionDirector):
                 self.get_logger().error(f"Unknown state: {self.FSM_state}")
                 self.transition_to_state(new_state="emergency")
 
-    def closest_point_on_line(self, A, d, P):
-        """Return the point Q on the line A + t*d closest to P, and the parameter t."""
-        A, d, P = (np.asarray(v, dtype=float) for v in (A, d, P))
-        dd = np.dot(d, d)
-        if dd == 0:
-            raise ValueError("Direction vector d must be non-zero.")
-        t = np.dot(P - A, d) / dd
-        return A + t * d, t
+    def contact_line(self, arm):
+        """Grasp line of an arm in contact: contact point and inward unit normal, in body frame."""
+        pose = self.tactip_pose_[arm]
+        P_BC = self.evaluate_P_BC(
+            *self.servo_state.position[arm*3 : arm*3+3],
+            np.deg2rad(pose.angular.x), np.deg2rad(pose.angular.y),
+            pose.linear.x/1000., pose.linear.y/1000., pose.linear.z/1000.)
+        return P_BC[:3, 3].copy(), -P_BC[:3, 2]  # inward normal is -z of the contact frame
+
+    def guidance_field(self, p, c, n):
+        """Velocity at p towards the line c + t*n and along -n. Returns (velocity, lateral error)."""
+        e = p - c
+        e_perp = e - np.dot(n, e) * n
+        gate = np.exp(-np.dot(e_perp, e_perp) / self.w**2)
+        return self.saturate(-self.k_lat * e_perp - self.v_app * gate * n), e_perp
+
+    def saturate(self, v):
+        """Cap the speed at v_max, keeping the direction."""
+        return v * min(1.0, self.v_max / max(np.linalg.norm(v), 1e-9))
 
     def calculate_angle(self, v1, v2, axis=None):
         """Angle between v1 and v2 in radians.
