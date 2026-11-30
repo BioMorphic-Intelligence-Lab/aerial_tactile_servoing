@@ -28,6 +28,7 @@ class PinchGraspMission(TactileMissionDirector):
         self.kp_drift = 0.01
         self.kp_force = 0.005
         self.squeeze_force_ref = 4.0
+        self.min_separation = 0.005  # [m] contact points closer than this: nothing between the tips, stop squeezing
         self.approach_speed = 0.45
 
         # Follower guidance field: attract to the grasp line, approach along it
@@ -137,58 +138,29 @@ class PinchGraspMission(TactileMissionDirector):
                 self.state_move_arms_task_velocity(pdot_des=v_cmd, transition=transition, next_state=next_state, state_number=26)
 
             case "control_grasp":
-                # Test: calculate the 
+                # Squeeze along the line between the two contact points, with equal and opposite velocities.
+                # The pushes are collinear (no couple) and cannot translate the object together.
+                c0, n0 = self.contact_line(0)
+                c1, n1 = self.contact_line(1)
+                line = c0 - c1  # contact line, arm 1 -> arm 0
+                separation = np.linalg.norm(line)
+                mean_force = (self.tactip_wrench_[0].force.z + self.tactip_wrench_[1].force.z)/2.
 
-                # Step 1: calculate 
-                v_c_cmd = np.zeros(self.n_arms*3)
-                p_BC = np.zeros(self.n_arms*3)
-                R_CS_block = np.zeros((self.n_arms*3, self.n_arms*3))
-                R_BS_block = np.zeros((self.n_arms*3, self.n_arms*3))
-                for n in range(self.n_arms):
-                    P_BC = self.evaluate_P_BC(
-                        *self.servo_state.position[n*3 : n*3+3], 
-                        np.deg2rad(self.tactip_pose_[n].angular.x), 
-                        np.deg2rad(self.tactip_pose_[n].angular.y), 
-                        self.tactip_pose_[n].linear.x/1000., 
-                        self.tactip_pose_[n].linear.y/1000., 
-                        self.tactip_pose_[n].linear.z/1000.)
+                v_b_cmd = np.zeros(6)
+                if separation > self.min_separation:
+                    u = line/separation
+                    s = self.kp_force * (self.squeeze_force_ref - mean_force)  # >0 closes the grasp
+                    v_b_cmd[0:3] = -s * u
+                    v_b_cmd[3:6] = s * u
+                self.publish_vcmd(v_b_cmd)
 
-                    p_BC[n*3 : n*3+3] = P_BC[0:3, 3]
-
-                    force_x_ref = self.kp_shear * np.deg2rad(self.tactip_pose_[n].angular.y)
-
-                    v_c_cmd[n*3 : n*3+3] = np.array([
-                        0.0,#0.05*(self.kp_shear * np.deg2rad(self.tactip_pose_[n].angular.y) - self.tactip_wrench_[n].force.x),
-                        0.0, #-self.kp_shear * np.deg2rad(self.tactip_pose_[n].angular.x), #+ self.kp_drift * np.deg2rad(self.tactip_pose_[0].angular.x+self.tactip_pose_[1].angular.x),
-                        -self.kp_force * (self.squeeze_force_ref - self.tactip_wrench_[n].force.z)
-                    ])
-                    R_CS_block[n*3:n*3+3, n*3:n*3+3] = self.evaluate_R_CS(np.deg2rad(self.tactip_pose_[n].angular.x), np.deg2rad(self.tactip_pose_[n].angular.y))
-                    R_BS_block[n*3:n*3+3, n*3:n*3+3] = self.evaluate_R_BS(*self.servo_state.position[n*3:n*3+3])
-                self.publish_vcmd(v_c_cmd)
-
-                # Print direction vector
-                direction = p_BC[0:3] - p_BC[3:6]
-                angle = self.calculate_angle(direction, np.array([0.0, 1.0, 0.0]))
-                midpoint = (p_BC[0:3] + p_BC[3:6])/2.
-                self.get_logger().info(f"Dir between fingertips: [{direction[0]:.2f}, {direction[1]:.2f}, {direction[2]:.2f}], angle: {angle:.2f} rad/{angle*180./np.pi:.2f} deg, midpoint [{midpoint[0]:.2f}, {midpoint[1]:.2f}, {midpoint[2]:.2f}]", throttle_duration_sec=1.0)
-                
-                # Get contact face estimate
-
-                
-                # Invert rotation
-                R_SC_block = R_CS_block.T
-                R_BC_block = R_BS_block@R_SC_block
-                v_b_cmd = R_BC_block@v_c_cmd # Rotate from contact frame into sensor frame
-
-                # contact normal vector in body frame (contact normal inward is -z in the contact frame)
-                n_B = R_BC_block @ np.array([0., 0., -1., 0., 0., -1.]) # Should be 6x1
-                n_obj = n_B[0:3]-n_B[3:6] # this is the direction vector of the object orientation
-                n_B_ref = np.array([0., 1., 0.])
-
-
+                midpoint = (c0 + c1)/2.
+                self.get_logger().info(
+                    f"Contact line to normals: {np.rad2deg(self.calculate_angle(line, -n0)):.1f} | {np.rad2deg(self.calculate_angle(line, n1)):.1f} deg, "
+                    f"separation {separation*1000:.1f} mm, midpoint [{midpoint[0]:.3f}, {midpoint[1]:.3f}, {midpoint[2]:.3f}]", throttle_duration_sec=1.0)
 
                 transition = False
-                self.get_logger().info(f"[29] Grasp force: {self.tactip_wrench_[0].force.z:.2f} N | {self.tactip_wrench_[1].force.z:.2f} N, {(datetime.datetime.now()-self.state_start_time).seconds:.1f}/30 sec", throttle_duration_sec=1.0)
+                self.get_logger().info(f"[30] Grasp force: {self.tactip_wrench_[0].force.z:.2f} N | {self.tactip_wrench_[1].force.z:.2f} N, {(datetime.datetime.now()-self.state_start_time).seconds:.1f}/30 sec", throttle_duration_sec=1.0)
                 if (datetime.datetime.now()-self.state_start_time).seconds > 30.:
                     transition = True
 
