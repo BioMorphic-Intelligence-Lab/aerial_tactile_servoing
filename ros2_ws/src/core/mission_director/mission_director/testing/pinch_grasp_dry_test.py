@@ -163,6 +163,9 @@ class PinchGraspMission(TactileMissionDirector):
                 self.get_logger().info(f"[30] Grasp force: {self.tactip_wrench_[0].force.z:.2f} N | {self.tactip_wrench_[1].force.z:.2f} N, {(datetime.datetime.now()-self.state_start_time).seconds:.1f}/30 sec", throttle_duration_sec=1.0)
                 if (datetime.datetime.now()-self.state_start_time).seconds > 30.:
                     transition = True
+                # elif not all(self.tactip_contact_):
+                #     transition = True
+                #     self.get_logger().info(f"Contact lost, payload out of grasp? Transitioning to release.")
 
                 self.state_move_arms_task_velocity(pdot_des=v_b_cmd, transition=transition, next_state="release", state_number=30)
 
