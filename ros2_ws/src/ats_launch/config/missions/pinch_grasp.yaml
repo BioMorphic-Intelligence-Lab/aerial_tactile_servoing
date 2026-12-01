@@ -14,7 +14,7 @@
       frequency: 100.0
       position_clip: 3.0
       n_arms: 2
-      tolerance: 0.1
+      tolerance: 0.01
       # sm.sim and sm.fcu_on are NOT set here: they describe the run environment
       # (simulation vs hardware, flight controller in the loop or not), so the
       # launch owns them. vbats.launch.py -> real, fcu_on arg (default true);
@@ -40,12 +40,14 @@
     fake_data: true
     verbose: false
     test_model_time: false
+    backend: 'rknn'
     zero_when_no_contact: true
+    ssim_dims: [320, 240]
 
 /manipulator:
   ros__parameters:
-    frequency: 50.
-    minimum_pivot_distance: 1.0
+    frequency: 100.
+    minimum_pivot_distance: 0.5
     pivot_ramp: 1.0
     verbose: false
     n_arms: 2

@@ -169,16 +169,6 @@ class PinchGraspMission(TactileMissionDirector):
 
                 self.state_move_arms_task_velocity(pdot_des=v_b_cmd, transition=transition, next_state="release", state_number=30)
 
-            case "hold_grasp":
-                transition = False
-                self.get_logger().info(f"[28] Grasp force: {self.tactip_wrench_[0].force.z:.2f} N | {self.tactip_wrench_[1].force.z:.2f} N, {(datetime.datetime.now()-self.state_start_time).seconds:.1f}/40 sec", throttle_duration_sec=1.0)
-                
-                if (datetime.datetime.now()-self.state_start_time).seconds > 40.:
-                    transition = True
-                elif self.input_state == 1:
-                    transition = True
-                self.state_move_arms_task_velocity(pdot_des=[0.0, -0.0, 0.0, 0.0, 0.0, 0.0], transition=transition, next_state="release", state_number=18)
-
             case "release":
                 self.state_move_arms_joint_position(q_des=self.land_arm_position, next_state="done")
 

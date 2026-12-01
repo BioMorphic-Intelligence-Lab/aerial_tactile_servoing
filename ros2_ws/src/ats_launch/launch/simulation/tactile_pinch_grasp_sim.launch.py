@@ -15,8 +15,8 @@ which makes the shared stack run the Gazebo graph + sim_remapper instead of the
 hardware drivers and override the sim-only params (sm.sim, fcu_on, fake_data).
 The mission director itself is unchanged and unaware of sim vs real.
 
-  ros2 launch ats_launch vbats_sim.launch.py
-  ros2 launch ats_launch vbats_sim.launch.py logging:=true
+  ros2 launch ats_launch tactile_pinch_grasp_sim.launch.py
+  ros2 launch ats_launch tactile_pinch_grasp_sim.launch.py logging:=true
 """
 
 
