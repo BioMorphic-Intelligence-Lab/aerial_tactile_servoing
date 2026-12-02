@@ -41,6 +41,7 @@ argument. `kp`/`kd`/`tolerance` apply in velocity mode only.
 | `minimum_pivot_distance` | 1.5 | Multi-arm collision guard: min base-joint separation (rad). |
 | `pivot_ramp` | 1.0 | Velocity-mode guard ramp width (dimensionless). |
 | `link_lengths` | `[0.12025, 0.336, 0.325]` | Link lengths for the kinematics. |
+| `k_phi` | 2.0 | Orientation-hold gain (1/s) for `task/velocity_orientation`. |
 
 > Link lengths are the `link_lengths` parameter. They may differ from the values in
 > `velocity_based_ats.py` — see
@@ -54,3 +55,22 @@ argument. `kp`/`kd`/`tolerance` apply in velocity mode only.
 | sub | `/manipulator/in/position` | `geometry_msgs/TwistStamped` |
 | sub | `/manipulator/in/velocity` | `geometry_msgs/TwistStamped` |
 | pub | `/servo/in/state` | `sensor_msgs/JointState` |
+| sub | `/manipulator/in/arm_<i>/task/velocity_orientation` | `geometry_msgs/TwistStamped` |
+| pub | `/manipulator/out/arm_<i>/task/orientation` | `geometry_msgs/PointStamped` (`point.x` = φ) |
+
+## Orientation-holding task velocity
+
+A 3-DOF arm cannot control end-effector position and orientation independently. This mode
+gives up body z: it controls the body x/y end-effector velocity and the angle φ of the sensor
+axis about body x. With `R_BS = Rx(q1)·Ry(q2)·Rx(q3)`:
+
+    φ = atan2(c1·s3 + s1·c2·c3,  c1·c2·c3 − s1·s3)        (= q1 + q3 when q2 = 0)
+
+When q2 = 0 and the x velocity is zero, q2 stays zero and the full orientation `Rx(q1+q3)` is
+held. The end effector then drifts in body z on a circle of radius L0+L1. The task Jacobian
+`[J_v,x; J_v,y; ∂φ/∂q]` is singular when the shoulder is horizontal (q1 = ±90° at q2 = 0).
+
+Command: `twist.linear.x/y` is the body velocity (`linear.z` is ignored), and `twist.angular.x`
+is the φ setpoint. NaN means "hold the φ present when the mode was entered". φ is servoed with
+`k_phi` and recomputed every cycle through the pseudo-inverse of the task Jacobian. Any other
+command on that arm ends the mode.

@@ -5,7 +5,7 @@ import numpy as np
 from rclpy.node import Node
 from std_msgs.msg import Int32
 from sensor_msgs.msg import JointState
-from geometry_msgs.msg import PointStamped
+from geometry_msgs.msg import PointStamped, TwistStamped
 
 from px4_msgs.msg import TrajectorySetpoint
 from px4_msgs.msg import OffboardControlMode
@@ -64,21 +64,27 @@ class UAMStateMachine(Node):
         self.joint_pos_publishers_ = []
         self.task_vel_publishers_ = []
         self.joint_vel_publishers_ = []
+        self.task_vel_orientation_publishers_ = []
         self.task_pos_subscribers_ = []
         self.task_vel_subscribers_ = []
+        self.task_orientation_subscribers_ = []
 
         self.arm_task_positions_ = [None] * self.n_arms
         self.arm_task_velocities_ = [None] * self.n_arms
+        self.arm_task_orientations_ = [None] * self.n_arms  # sensor-axis angle about body x [rad]
         for i in range(self.n_arms):
             self.task_pos_publishers_.append(self.create_publisher(PointStamped, '/manipulator/in/arm_'+str(i)+'/task/position', 10))
             self.joint_pos_publishers_.append(self.create_publisher(JointState, '/manipulator/in/arm_'+str(i)+'/joint/position', 10))
             self.task_vel_publishers_.append(self.create_publisher(PointStamped, '/manipulator/in/arm_'+str(i)+'/task/velocity', 10))
             self.joint_vel_publishers_.append(self.create_publisher(JointState, '/manipulator/in/arm_'+str(i)+'/joint/velocity', 10))
+            self.task_vel_orientation_publishers_.append(self.create_publisher(TwistStamped, '/manipulator/in/arm_'+str(i)+'/task/velocity_orientation', 10))
 
             self.task_pos_subscribers_.append(self.create_subscription(
                 PointStamped, '/manipulator/out/arm_'+str(i)+'/task/position', self._make_task_pos_callback(i), 10))
             self.task_vel_subscribers_.append(self.create_subscription(
                 PointStamped, '/manipulator/out/arm_'+str(i)+'/task/velocity', self._make_task_vel_callback(i), 10))
+            self.task_orientation_subscribers_.append(self.create_subscription(
+                PointStamped, '/manipulator/out/arm_'+str(i)+'/task/orientation', self._make_task_orientation_callback(i), 10))
             
         self.sub_servo_states = self.create_subscription(JointState, '/servo/out/state', self.servo_state_callback, 10)
 
@@ -280,6 +286,11 @@ class UAMStateMachine(Node):
             self.arm_task_velocities_[index] = np.array([msg.point.x, msg.point.y, msg.point.z])
         return callback
 
+    def _make_task_orientation_callback(self, index):
+        def callback(msg: PointStamped):
+            self.arm_task_orientations_[index] = msg.point.x
+        return callback
+
 
     #--------------------------------------------------------------------------
     # State Machine state executors
@@ -435,9 +446,9 @@ class UAMStateMachine(Node):
         dof = len(q_des)//self.n_arms
         for i in range(self.n_arms):
             self.publish_joint_pos(arm_index=i, q_des=q_des[i*3:i*3+3])
-            error = max(abs(np.array(q_des[i*dof : (i+1)*dof]) - np.array(self.servo_state.position[i*dof : (i+1)*dof])))
+            error = max(error, max(abs(np.array(q_des[i*dof : (i+1)*dof]) - np.array(self.servo_state.position[i*dof : (i+1)*dof]))))
         
-        self.get_logger().info(f"[{state_number}] q_des: {q_des}, servo_state: {self.servo_state.position} Total position error = {error} tolerance: {self.tolerance}", throttle_duration_sec=5.)
+        #self.get_logger().info(f"[{state_number}] q_des: {q_des}, servo_state: {self.servo_state.position} Total position error = {error} tolerance: {self.tolerance}", throttle_duration_sec=5.)
 
         # State transition
         if not self.offboard and self.fcu_on and self.flying:
@@ -563,6 +574,60 @@ class UAMStateMachine(Node):
                 self.publish_joint_vel(arm_index=n, qdot_des=[0.0 for x in range(3)])
             self.transition_to_state(new_state=next_state)
 
+
+    """ Move arms with a body x/y end-effector velocity while holding the end-effector orientation.
+    Body z is relinquished: the manipulator controller servoes x, y and the sensor-axis angle phi about
+    body x. With q2 = 0 and zero x velocity the full end-effector orientation is held.
+    Args:
+        v_xy (list): Body x/y end-effector velocities [vx0, vy0, vx1, vy1, ...]. Length 2*n_arms.
+        phi_des (list, optional): Sensor-axis angle about body x per arm [rad]. None (or NaN entries) holds the
+            orientation the arm has when the state is entered. Defaults to None.
+        compensate_z (bool, optional): Move the drone vertically with the mean end-effector body z velocity so
+            the end effectors stay level in the world. Defaults to False.
+        transition (bool, optional): Set to True to transition to the next state. Default False.
+        next_state (str, optional): Next state to transition to after completion. Defaults to 'emergency'.
+        state_number (int, optional): Manually specified state number. Defaults to 16.
+    """
+    def state_move_arms_task_velocity_orientation(self, v_xy: list, phi_des: list=None, compensate_z: bool=False,
+                                                  transition: bool=False, next_state: str='emergency', state_number: int=16):
+        self.handle_state(state_number=state_number)
+
+        if len(v_xy) != self.n_arms*2 or (phi_des is not None and len(phi_des) != self.n_arms):
+            self.get_logger().error(f"[STATE {state_number}] v_xy must be length {self.n_arms*2} and phi_des length {self.n_arms}. Terminating.")
+            self.transition_to_state(new_state='emergency')
+            return
+
+        # Run once when the state is called for the first time.
+        if self.first_state_loop:
+            self.hover_position[0] = self.vehicle_local_position.x
+            self.hover_position[1] = self.vehicle_local_position.y
+            self.hover_position[2] = self.vehicle_local_position.z
+            self.hover_position[3] = self.vehicle_local_position.heading
+            self.get_logger().info(f'[{state_number}] Hovering at altitude: {self.hover_position[2]:.2f} m while moving arms at body xy speed {v_xy}, '
+                                   f'orientation {"hold" if phi_des is None else phi_des}, z compensation {compensate_z}')
+            self.first_state_loop = False
+
+        for i in range(self.n_arms):
+            msg = TwistStamped()
+            msg.twist.linear.x = float(v_xy[i*2])
+            msg.twist.linear.y = float(v_xy[i*2+1])
+            msg.twist.angular.x = float('nan') if phi_des is None else float(phi_des[i])
+            msg.header.stamp = self.get_clock().now().to_msg()
+            self.task_vel_orientation_publishers_[i].publish(msg)
+
+        if compensate_z and all(v is not None for v in self.arm_task_velocities_):
+            v_ez = np.mean([v[2] for v in self.arm_task_velocities_])
+            self.hover_position[2] -= v_ez / self.frequency
+        self.publish_trajectory_position_setpoint(*self.hover_position)
+
+        # State transition
+        if not self.offboard and self.fcu_on and self.flying:
+            self.transition_to_state('emergency')
+        elif transition or self.input_state == 1:
+            # Set all joint velocities to zero before exiting state (also ends the orientation-hold mode)
+            for n in range(self.n_arms):
+                self.publish_joint_vel(arm_index=n, qdot_des=[0.0 for x in range(3)])
+            self.transition_to_state(new_state=next_state)
 
     """ Move the UAM to a specified position using position control mode until a transition condition is met.
     Args:

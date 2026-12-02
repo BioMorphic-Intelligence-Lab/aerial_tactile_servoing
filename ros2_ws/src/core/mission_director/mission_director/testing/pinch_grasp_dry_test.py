@@ -77,9 +77,12 @@ class PinchGraspMission(TactileMissionDirector):
                         self.set_new_ssim_ref(True) # Get new SSIM reference image
                 self.state_do_nothing(next_state="approach_grasp")
 
+            case "arms_pregrasp":
+                self.state_move_arms_joint_position(q_des=self.pre_grasp_arm_position, next_state="approach_grasp")
+
             case "approach_grasp":
                 # self.get_logger().info(f"{self.tactip_contact_}")
-                next_state="hold_grasp"
+                next_state="emergency" # Placeholder, gets reassigned below
                 if abs(self.arm_task_positions_[0][1]) < 0.01 or abs(self.arm_task_positions_[1][1]) < 0.01:
                     self.get_logger().info("Transition by approach of center")
                     next_state="control_grasp"
@@ -91,7 +94,9 @@ class PinchGraspMission(TactileMissionDirector):
                     transition = True
                 else:
                     transition = False
-                self.state_move_arms_task_velocity(pdot_des=[0.0, -self.approach_speed, 0.0, 0.0, self.approach_speed, 0.0], transition=transition, next_state=next_state, state_number=25)
+                # Straight-line approach along body y, holding the end effectors horizontal (body z is free)
+                self.state_move_arms_task_velocity_orientation(v_xy=[0.0, -self.approach_speed, 0.0, self.approach_speed], phi_des=self.approach_phi,
+                                                               compensate_z=self.approach_compensate_z, transition=transition, next_state=next_state, state_number=25)
 
             case "approach_follow":
                 # Leader presses lightly; once it is loaded, the follower converges to its grasp line and approaches along it
@@ -137,7 +142,7 @@ class PinchGraspMission(TactileMissionDirector):
                     transition = True
                 self.state_move_arms_task_velocity(pdot_des=v_cmd, transition=transition, next_state=next_state, state_number=26)
 
-            case "control_grasp":
+            case "control_grasp": # TODO fly somewhere here
                 # Squeeze along the line between the two contact points, with equal and opposite velocities.
                 # The pushes are collinear (no couple) and cannot translate the object together.
                 c0, n0 = self.contact_line(0)

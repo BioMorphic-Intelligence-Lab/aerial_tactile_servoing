@@ -341,7 +341,7 @@ class TactipDriver(Node):
             self.publish_data_(
                 index=i,
                 stamp=stamp,
-                ssim=0.3,
+                ssim=0.9,
                 pose=[0.0, 0.0, -3.0, 0.0, 0.0, 0.0],
                 wrench=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 

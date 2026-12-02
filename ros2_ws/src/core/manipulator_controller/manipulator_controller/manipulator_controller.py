@@ -4,7 +4,7 @@ from rclpy.node import Node
 
 import numpy as np
 from sensor_msgs.msg import JointState
-from geometry_msgs.msg import PointStamped
+from geometry_msgs.msg import PointStamped, TwistStamped
 import itertools
 
 
@@ -53,6 +53,10 @@ class ManipulatorController(Node):
           * /manipulator/in/arm_<i>/task/velocity   (PointStamped) -- an
             end-effector velocity, mapped to joint rates via the pseudo-inverse
             of the arm Jacobian.
+          * /manipulator/in/arm_<i>/task/velocity_orientation (TwistStamped) --
+            body x/y end-effector velocity (twist.linear.x/y) while holding the
+            sensor-axis angle phi about body x (twist.angular.x, NaN = hold the
+            angle at mode entry). Body z is left free. See velocity_orientation_ik.
         The most recent command wins; a position command clears any standing
         velocity command and vice versa.
 
@@ -83,6 +87,7 @@ class ManipulatorController(Node):
         self.declare_parameter('kd', 0.3) # joint position control d gain (velocity mode only)
         self.declare_parameter('tolerance', 0.2) # velocity-mode position tolerance
         self.declare_parameter('link_lengths', [0.12025, 0.336, 0.325])
+        self.declare_parameter('k_phi', 2.0) # [1/s] orientation-hold gain (task/velocity_orientation)
 
         # Param grabbing
         self.frequency = self.get_parameter('frequency').get_parameter_value().double_value
@@ -124,6 +129,7 @@ class ManipulatorController(Node):
             'link_lengths': self.get_parameter('link_lengths').get_parameter_value().double_array_value,
             'min_angles': min_angles,
             'max_angles': max_angles,
+            'k_phi': self.get_parameter('k_phi').get_parameter_value().double_value,
         }
 
         # Servo interface
@@ -135,18 +141,22 @@ class ManipulatorController(Node):
         self.joint_pos_subscribers_ = []
         self.task_vel_subscribers_ = []
         self.joint_vel_subscribers_ = []
+        self.task_vel_orientation_subscribers_ = []
 
         self.task_pos_publishers_ = []
         self.task_vel_publishers_ = []
+        self.task_orientation_publishers_ = []
         self.arms = [Arm(i, self.arm_params) for i in range(self.n_arms)]
         for arm in self.arms:
             self.task_pos_subscribers_.append(self.create_subscription(PointStamped, '/manipulator/in/arm_'+str(arm.index)+'/task/position', arm.on_task_position, 10))
             self.joint_pos_subscribers_.append(self.create_subscription(JointState, '/manipulator/in/arm_'+str(arm.index)+'/joint/position', arm.on_joint_position, 10))
             self.task_vel_subscribers_.append(self.create_subscription(PointStamped, '/manipulator/in/arm_'+str(arm.index)+'/task/velocity', arm.on_task_velocity, 10))
             self.joint_vel_subscribers_.append(self.create_subscription(JointState, '/manipulator/in/arm_'+str(arm.index)+'/joint/velocity', arm.on_joint_velocity, 10))
+            self.task_vel_orientation_subscribers_.append(self.create_subscription(TwistStamped, '/manipulator/in/arm_'+str(arm.index)+'/task/velocity_orientation', arm.on_task_velocity_orientation, 10))
 
             self.task_pos_publishers_.append(self.create_publisher(PointStamped, '/manipulator/out/arm_'+str(arm.index)+'/task/position', 10))
             self.task_vel_publishers_.append(self.create_publisher(PointStamped, '/manipulator/out/arm_'+str(arm.index)+'/task/velocity', 10))
+            self.task_orientation_publishers_.append(self.create_publisher(PointStamped, '/manipulator/out/arm_'+str(arm.index)+'/task/orientation', 10))
         # Data
         self.servo_state = None
         self.last_time = None  # for measured-dt integration in position mode
@@ -190,6 +200,7 @@ class ManipulatorController(Node):
             arm.update()
             self.publish_arm_task_positions(i)
             self.publish_arm_task_velocities(i)
+            self.publish_arm_task_orientation(i)
 
     def callback_servo(self, msg):
         """ Update the servo data
@@ -218,6 +229,12 @@ class ManipulatorController(Node):
             msg.point.x, msg.point.y, msg.point.z = velocities
             msg.header.stamp = self.get_clock().now().to_msg()
             self.task_vel_publishers_[index].publish(msg)
+
+    def publish_arm_task_orientation(self, index):
+            msg = PointStamped()
+            msg.point.x = self.arms[index].task_orientation
+            msg.header.stamp = self.get_clock().now().to_msg()
+            self.task_orientation_publishers_[index].publish(msg)
 
     def publish_servo_command(self, cmd):
         if self.n_arms > 1:
@@ -283,9 +300,12 @@ class Arm:
         self.qdot_present = None
         self.qdot_cmd = None
         self.q_set = None  # integrated position setpoint for velocity commands in position mode
+        self.vo_cmd = None  # (vx, vy, phi_des) for the orientation-holding task velocity mode
+        self.k_phi = arm_params['k_phi']
 
         self.task_positions = None
         self.task_velocities = None
+        self.task_orientation = None
 
     def on_task_position(self, msg):
         solution = self.position_inverse_kinematics(target_position=[msg.point.x, msg.point.y, msg.point.z])
@@ -293,6 +313,7 @@ class Arm:
             self.q_cmd = solution
             self.qdot_cmd = None
             self.q_set = None  # entering position intent; force the integrator to re-seed next time
+            self.vo_cmd = None
         else:
             return
 
@@ -300,20 +321,36 @@ class Arm:
         self.q_cmd = [msg.position[0], msg.position[1], msg.position[2]]
         self.qdot_cmd = None
         self.q_set = None  # entering position intent; force the integrator to re-seed next time
+        self.vo_cmd = None
 
     def on_task_velocity(self, msg):
         solution = self.velocity_inverse_kinematics(target_velocity=[msg.point.x, msg.point.y, msg.point.z])
         if solution is not None:
             self.qdot_cmd = solution
             self.q_cmd = None
+            self.vo_cmd = None
 
     def on_joint_velocity(self, msg):
         self.qdot_cmd = [msg.velocity[0], msg.velocity[1], msg.velocity[2]]
+        self.q_cmd = None
+        self.vo_cmd = None
+
+    def on_task_velocity_orientation(self, msg):
+        """Body x/y velocity with the sensor-axis angle phi held. NaN phi holds the
+        angle latched when the mode was entered (or the last given setpoint)."""
+        if self.q_present is None:
+            return
+        phi_des = msg.twist.angular.x
+        if math.isnan(phi_des):
+            phi_des = self.vo_cmd[2] if self.vo_cmd is not None else self.phi()
+        self.vo_cmd = (msg.twist.linear.x, msg.twist.linear.y, phi_des)
         self.q_cmd = None
 
     def compute_command(self, servo_mode, dt, kp, kd, tol):
         """Stage 2: convert the current joint-space reference into the field the
         active servo mode needs. Always returns a length-3 list."""
+        if self.vo_cmd is not None:  # orientation hold needs fresh feedback every cycle
+            self.qdot_cmd = self.velocity_orientation_ik(*self.vo_cmd)
         if servo_mode == 'velocity':
             if self.q_cmd is not None and self.qdot_cmd is None:  # position intent -> PD
                 qdot_cmd = []
@@ -350,6 +387,7 @@ class Arm:
     def update(self):
         self.task_positions = self.position_forward_kinematics()
         self.task_velocities = self.velocity_forward_kinematics()
+        self.task_orientation = self.phi()
 
     def position_forward_kinematics(self):
         q_1 = self.q_present[0]
@@ -450,6 +488,36 @@ class Arm:
         joint_velocities = jacobian_pinv @ np.array(target_velocity)
 
         return joint_velocities.tolist()
+
+    def phi(self):
+        """Angle of the sensor axis z_S about body x (= q1 + q3 when q2 = 0).
+
+        R_BS = Rx(q1) Ry(q2) Rx(q3), so z_S = [s2c3, -(c1s3 + s1c2c3), c1c2c3 - s1s3].
+        """
+        q1, q2, q3 = self.q_present[0:3]
+        return math.atan2(math.cos(q1)*math.sin(q3) + math.sin(q1)*math.cos(q2)*math.cos(q3),
+                          math.cos(q1)*math.cos(q2)*math.cos(q3) - math.sin(q1)*math.sin(q3))
+
+    def phi_jacobian(self):
+        """Gradient of phi w.r.t. q: [1, s2 s3 c3 / n, c2 / n], n = 1 - (s2 c3)^2.
+        Singular only when z_S is parallel to body x (n = 0)."""
+        q2, q3 = self.q_present[1], self.q_present[2]
+        n = max(1.0 - (math.sin(q2)*math.cos(q3))**2, 1e-6)
+        return np.array([1.0, math.sin(q2)*math.sin(q3)*math.cos(q3)/n, math.cos(q2)/n])
+
+    def task_orientation_jacobian(self):
+        """Task Jacobian for [vx, vy, phi_dot]: body z is the relinquished DOF."""
+        J = self.jacobian()
+        return np.vstack((J[0, :], J[1, :], self.phi_jacobian()))
+
+    def velocity_orientation_ik(self, vx, vy, phi_des):
+        """Joint rates for body x/y velocity with phi servoed to phi_des.
+
+        Singular at q1 = +-pi/2 when q2 = 0 (shoulder horizontal).
+        """
+        J = self.task_orientation_jacobian()
+        task = np.array([vx, vy, self.k_phi * _ang_diff(phi_des, self.phi())])
+        return (np.linalg.pinv(J) @ task).tolist()
 
     def jacobian(self):
         jac = np.empty((3,3))
