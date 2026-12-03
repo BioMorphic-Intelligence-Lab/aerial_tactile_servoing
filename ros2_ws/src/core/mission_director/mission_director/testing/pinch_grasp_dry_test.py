@@ -29,7 +29,6 @@ class PinchGraspMission(TactileMissionDirector):
         self.kp_force = 0.005
         self.squeeze_force_ref = 4.0
         self.min_separation = 0.005  # [m] contact points closer than this: nothing between the tips, stop squeezing
-        self.max_shear_ratio = 0.25  # tactile shear/normal force above this: slip is imminent (slips at ~0.3), release
         self.approach_speed = 0.1
         self.approach_phi = [-np.pi/2, np.pi/2]  # [rad] sensor-axis angle about body x per arm during the approach: horizontal, facing inward
         self.approach_compensate_z = False  # move the drone with the arms' body z drift during the straight-line approach
@@ -173,7 +172,7 @@ class PinchGraspMission(TactileMissionDirector):
                     v_b_cmd[3:6] = -s * self.grasp_n
                 self.publish_vcmd(v_b_cmd)
 
-                # Shear over normal force per tip: approaches the friction coefficient when the tip is about to slip
+                # Shear over normal force per tip, for logging
                 shear_ratio = [np.hypot(f.x, f.y)/f.z if f.z > self.min_line_force else 0.0 for f in (f0, f1)]
                 self.lost_ticks = 0 if all(self.tactip_contact_) else self.lost_ticks + 1
                 elapsed = (datetime.datetime.now()-self.state_start_time).total_seconds()
@@ -184,11 +183,7 @@ class PinchGraspMission(TactileMissionDirector):
                     f"{elapsed:.1f}/30 sec", throttle_duration_sec=1.0)
 
                 transition = False
-                if max(shear_ratio) > self.max_shear_ratio:
-                    self.get_logger().warn(f"Shear ratio {shear_ratio[0]:.2f} | {shear_ratio[1]:.2f}: object about to slip. Transitioning to release.")
-                    v_b_cmd[:] = 0.0
-                    transition = True
-                elif self.lost_ticks > self.contact_loss_time * self.frequency:
+                if self.lost_ticks > self.contact_loss_time * self.frequency:
                     self.get_logger().warn("Contact lost, object out of grasp? Transitioning to release.")
                     v_b_cmd[:] = 0.0
                     transition = True
