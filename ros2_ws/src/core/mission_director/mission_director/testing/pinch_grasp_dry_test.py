@@ -29,8 +29,10 @@ class PinchGraspMission(TactileMissionDirector):
         self.kp_force = 0.005
         self.squeeze_force_ref = 4.0
         self.min_separation = 0.005  # [m] contact points closer than this: nothing between the tips, stop squeezing
+        self.max_shear_ratio = 0.25  # tactile shear/normal force above this: slip is imminent (slips at ~0.3), release
         self.approach_speed = 0.1
-        self.approach_phi = [-np.pi/2, np.pi/2]
+        self.approach_phi = [-np.pi/2, np.pi/2]  # [rad] sensor-axis angle about body x per arm during the approach: horizontal, facing inward
+        self.approach_compensate_z = False  # move the drone with the arms' body z drift during the straight-line approach
 
         # Follower guidance field: attract to the grasp line, approach along it
         self.k_lat = 2.0            # [1/s] attraction to the grasp line
@@ -45,12 +47,13 @@ class PinchGraspMission(TactileMissionDirector):
         self.load_time = 0.2        # [s] leader must be loaded this long before the follower moves
         self.line_alpha = 0.1       # low-pass coefficient of the grasp line
         self.follow_timeout = 15.0  # [s]
-        self.contact_loss_time = 0.2  # [s] leader contact-loss debounce
+        self.contact_loss_time = 0.2  # [s] contact-loss debounce
 
         # Leader is the arm that touches first; the other arm follows
         self.leader = 0
         self.line_c = None          # grasp line: leader contact point...
         self.line_n = None          # ...and inward contact normal (unit)
+        self.grasp_n = None         # squeeze direction: inward normal of arm 0 on the object (unit)
         self.lost_ticks = 0
         self.loaded_ticks = 0
 
@@ -144,34 +147,53 @@ class PinchGraspMission(TactileMissionDirector):
                 self.state_move_arms_task_velocity(pdot_des=v_cmd, transition=transition, next_state=next_state, state_number=26)
 
             case "control_grasp": # TODO fly somewhere here
-                # Squeeze along the line between the two contact points, with equal and opposite velocities.
-                # The pushes are collinear (no couple) and cannot translate the object together.
+                # Squeeze along the object's face normal, with equal and opposite velocities. The contact forces are then
+                # normal to the faces and need no friction; offset between the tips gives a couple that turns the object
+                # back until its normal lines up with the tip line. Squeezing along the tip line instead lets the object
+                # yaw until the tips slide off it at the friction limit.
                 c0, n0 = self.contact_line(0)
                 c1, n1 = self.contact_line(1)
-                line = c0 - c1  # contact line, arm 1 -> arm 0
+                line = c1 - c0  # tip line, arm 0 -> arm 1
                 separation = np.linalg.norm(line)
-                mean_force = (self.tactip_wrench_[0].force.z + self.tactip_wrench_[1].force.z)/2.
+                f0, f1 = self.tactip_wrench_[0].force, self.tactip_wrench_[1].force
+                mean_force = (f0.z + f1.z)/2.
+
+                if self.first_state_loop:
+                    self.grasp_n = line/separation  # until both normals are reliable, squeeze along the tip line
+                    self.lost_ticks = 0
+                if f0.z > self.min_line_force and f1.z > self.min_line_force:
+                    n = n0 - n1  # the faces are parallel: average both inward normals
+                    self.grasp_n += self.line_alpha * (n/np.linalg.norm(n) - self.grasp_n)
+                    self.grasp_n /= np.linalg.norm(self.grasp_n)
 
                 v_b_cmd = np.zeros(6)
                 if separation > self.min_separation:
-                    u = line/separation
                     s = self.kp_force * (self.squeeze_force_ref - mean_force)  # >0 closes the grasp
-                    v_b_cmd[0:3] = -s * u
-                    v_b_cmd[3:6] = s * u
+                    v_b_cmd[0:3] = s * self.grasp_n
+                    v_b_cmd[3:6] = -s * self.grasp_n
                 self.publish_vcmd(v_b_cmd)
 
-                midpoint = (c0 + c1)/2.
+                # Shear over normal force per tip: approaches the friction coefficient when the tip is about to slip
+                shear_ratio = [np.hypot(f.x, f.y)/f.z if f.z > self.min_line_force else 0.0 for f in (f0, f1)]
+                self.lost_ticks = 0 if all(self.tactip_contact_) else self.lost_ticks + 1
+                elapsed = (datetime.datetime.now()-self.state_start_time).total_seconds()
+
                 self.get_logger().info(
-                    f"Contact line to normals: {np.rad2deg(self.calculate_angle(line, -n0)):.1f} | {np.rad2deg(self.calculate_angle(line, n1)):.1f} deg, "
-                    f"separation {separation*1000:.1f} mm, midpoint [{midpoint[0]:.3f}, {midpoint[1]:.3f}, {midpoint[2]:.3f}]", throttle_duration_sec=1.0)
+                    f"[30] Grasp force: {f0.z:.2f} N | {f1.z:.2f} N, shear ratio {shear_ratio[0]:.2f} | {shear_ratio[1]:.2f}, "
+                    f"object yaw {np.rad2deg(self.calculate_angle(line, self.grasp_n)):.1f} deg, separation {separation*1000:.1f} mm, "
+                    f"{elapsed:.1f}/30 sec", throttle_duration_sec=1.0)
 
                 transition = False
-                self.get_logger().info(f"[30] Grasp force: {self.tactip_wrench_[0].force.z:.2f} N | {self.tactip_wrench_[1].force.z:.2f} N, {(datetime.datetime.now()-self.state_start_time).seconds:.1f}/30 sec", throttle_duration_sec=1.0)
-                if (datetime.datetime.now()-self.state_start_time).seconds > 30.:
+                if max(shear_ratio) > self.max_shear_ratio:
+                    self.get_logger().warn(f"Shear ratio {shear_ratio[0]:.2f} | {shear_ratio[1]:.2f}: object about to slip. Transitioning to release.")
+                    v_b_cmd[:] = 0.0
                     transition = True
-                # elif not all(self.tactip_contact_):
-                #     transition = True
-                #     self.get_logger().info(f"Contact lost, payload out of grasp? Transitioning to release.")
+                elif self.lost_ticks > self.contact_loss_time * self.frequency:
+                    self.get_logger().warn("Contact lost, object out of grasp? Transitioning to release.")
+                    v_b_cmd[:] = 0.0
+                    transition = True
+                elif elapsed > 30.:
+                    transition = True
 
                 self.state_move_arms_task_velocity(pdot_des=v_b_cmd, transition=transition, next_state="release", state_number=30)
 
