@@ -14,7 +14,7 @@
       frequency: 100.0
       position_clip: 3.0
       n_arms: 2
-      tolerance: 0.01
+      tolerance: 0.02
       # sm.sim and sm.fcu_on are NOT set here: they describe the run environment
       # (simulation vs hardware, flight controller in the loop or not), so the
       # launch owns them. vbats.launch.py -> real, fcu_on arg (default true);

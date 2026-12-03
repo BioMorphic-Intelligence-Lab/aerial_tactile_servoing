@@ -448,7 +448,7 @@ class UAMStateMachine(Node):
             self.publish_joint_pos(arm_index=i, q_des=q_des[i*3:i*3+3])
             error = max(error, max(abs(np.array(q_des[i*dof : (i+1)*dof]) - np.array(self.servo_state.position[i*dof : (i+1)*dof]))))
         
-        #self.get_logger().info(f"[{state_number}] q_des: {q_des}, servo_state: {self.servo_state.position} Total position error = {error} tolerance: {self.tolerance}", throttle_duration_sec=5.)
+        self.get_logger().info(f"[{state_number}] q_des: {q_des}, servo_state: {self.servo_state.position} Total position error = {error} tolerance: {self.tolerance}", throttle_duration_sec=5.)
 
         # State transition
         if not self.offboard and self.fcu_on and self.flying:

@@ -39,9 +39,9 @@ class PinchGraspMission(TactileMissionDirector):
         self.kp_force = 0.005
         self.squeeze_force_ref = 4.0
         self.min_separation = 0.005  # [m] contact points closer than this: nothing between the tips, stop squeezing
-        self.approach_speed = 0.2
+        self.approach_speed = 0.1
         self.approach_phi = [-np.pi/2, np.pi/2]  # [rad] sensor-axis angle about body x per arm during the approach: horizontal, facing inward
-        self.approach_compensate_z = False  # move the drone with the arms' body z drift during the straight-line approach
+        self.approach_compensate_z = True  # move the drone with the arms' body z drift during the straight-line approach
 
         # Follower guidance field: attract to the grasp line, approach along it
         self.k_lat = 2.0            # [1/s] attraction to the grasp line
@@ -107,7 +107,7 @@ class PinchGraspMission(TactileMissionDirector):
                 next_state="emergency" # Placeholder, gets reassigned below
                 if abs(self.arm_task_positions_[0][1]) < 0.01 or abs(self.arm_task_positions_[1][1]) < 0.01:
                     self.get_logger().info("Transition by approach of center")
-                    next_state="control_grasp"
+                    next_state="release"
                     transition = True
                 elif any(self.tactip_contact_):
                     self.leader = 0 if self.tactip_contact_[0] else 1

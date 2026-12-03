@@ -29,7 +29,8 @@ class PinchGraspMission(TactileMissionDirector):
         self.kp_force = 0.005
         self.squeeze_force_ref = 4.0
         self.min_separation = 0.005  # [m] contact points closer than this: nothing between the tips, stop squeezing
-        self.approach_speed = 0.45
+        self.approach_speed = 0.1
+        self.approach_phi = [-np.pi/2, np.pi/2]
 
         # Follower guidance field: attract to the grasp line, approach along it
         self.k_lat = 2.0            # [1/s] attraction to the grasp line
@@ -85,7 +86,7 @@ class PinchGraspMission(TactileMissionDirector):
                 next_state="emergency" # Placeholder, gets reassigned below
                 if abs(self.arm_task_positions_[0][1]) < 0.01 or abs(self.arm_task_positions_[1][1]) < 0.01:
                     self.get_logger().info("Transition by approach of center")
-                    next_state="control_grasp"
+                    next_state="release"
                     transition = True
                 elif any(self.tactip_contact_):
                     self.leader = 0 if self.tactip_contact_[0] else 1
@@ -96,7 +97,7 @@ class PinchGraspMission(TactileMissionDirector):
                     transition = False
                 # Straight-line approach along body y, holding the end effectors horizontal (body z is free)
                 self.state_move_arms_task_velocity_orientation(v_xy=[0.0, -self.approach_speed, 0.0, self.approach_speed], phi_des=self.approach_phi,
-                                                               compensate_z=self.approach_compensate_z, transition=transition, next_state=next_state, state_number=25)
+                                                               compensate_z=False, transition=transition, next_state=next_state, state_number=25)
 
             case "approach_follow":
                 # Leader presses lightly; once it is loaded, the follower converges to its grasp line and approaches along it
