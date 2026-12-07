@@ -23,25 +23,25 @@ class PinchGraspMission(TactileMissionDirector):
 
 
         # Make into parameters
-        self.kp_force = 0.02        # [m/s/N] large enough to clear the servo velocity resolution
-        self.squeeze_force_ref = 4.0
-        self.approach_speed = 0.1
-        self.approach_phi = [-np.pi/2, np.pi/2]  # [rad] sensor-axis angle about body x per arm during the approach: horizontal, facing inward
+        self.kp_force = 0.02        # [m/s/N] squeeze speed per newton of force error (mean of both tips)
+        self.squeeze_force_ref = 4.0  # [N] final squeeze force the force target ramps up to
+        self.approach_speed = 0.1   # [m/s] speed of each tip towards the object during the approach
+        self.approach_phi = [-np.pi/2, np.pi/2]  # [rad] sensor-axis angle about body x per arm during the approach
 
-        self.min_line_force = 0.5   # [N] below this the tactile normal is biased: the grasp is not loaded
-        self.line_alpha = 0.1       # low-pass coefficient of the squeeze direction
-        self.contact_loss_time = 0.2  # [s] contact-loss debounce
+        self.min_line_force = 0.5   # [N] both tips must exceed this for the grasp to count as loaded (latch, normal update, orientation hold)
+        self.line_alpha = 0.1       # low-pass coefficient of the squeeze direction, per control tick
+        self.contact_loss_time = 0.2  # [s] how long either tip may report no contact before releasing
 
         # Object orientation hold during the squeeze: opposite tangential tip motion turns the object back to the
         # face normal latched when the grasp first loaded
-        self.k_rot = 4.0            # [1/s] object rotation rate per rad of orientation error
-        self.v_rot_max = 0.02       # [m/s] tangential tip speed cap
+        self.k_rot = 4.0            # [1/s] commanded object rotation rate per rad of orientation error
+        self.v_rot_max = 0.02       # [m/s] maximum tangential tip speed of the orientation hold
 
         # Squeeze loading: the force target ramps up from the force at first contact, and only while the object holds its
         # orientation, so the rotation disturbance (which grows with the squeeze force) builds no faster than the
         # orientation hold corrects it
-        self.force_ramp_rate = 1.0  # [N/s] force target ramp rate
-        self.ramp_gate = np.deg2rad(10.0)  # [rad] pause the ramp while the object is turned further than this
+        self.force_ramp_rate = 1.0  # [N/s] rate at which the force target rises
+        self.ramp_gate = np.deg2rad(10.0)  # [rad] the force ramp pauses while the orientation error exceeds this
 
         self.grasp_n = None         # squeeze direction: inward normal of arm 0 on the object (unit)
         self.grasp_n_ref = None     # face normal latched when both tips first loaded: orientation to hold
@@ -157,7 +157,7 @@ class PinchGraspMission(TactileMissionDirector):
 
                 self.get_logger().info(
                     f"[30] Grasp force: {f0.z:.2f} N | {f1.z:.2f} N, target {self.force_target:.2f} N{' (paused)' if ramp_paused else ''}, "
-                    f"object rotation {np.rad2deg(rot_angle):.1f} deg, "                    
+                    f"object rotation {np.rad2deg(rot_angle):.1f} deg, "
                     f"separation {separation*1000:.1f} mm, "
                     f"{elapsed:.1f}/30 sec", throttle_duration_sec=1.0)
 
