@@ -1,18 +1,18 @@
-import numpy as np
 import datetime
+import numpy as np
 
-from geometry_msgs.msg import TwistStamped, PoseStamped
 
+from geometry_msgs.msg import TwistStamped
+from std_msgs.msg import Float64
 from mission_director.base_classes.tactile_mission_director import TactileMissionDirector, run_mission
 
+# TODO: Add enum class for state numbers
 
 class PinchGraspMission(TactileMissionDirector):
     """Tactile pinch grasping mission.
 
-    Same consolidated pattern as vbats: only the mission-specific FSM lives here.
-    It adds a mocap subscription to the door pose and disengages once the door
-    has swung past a configurable open angle. All tuning is in
-    config/missions/pinch_grasp.yaml.
+    The flying version of the pinch grasp dry test (testing/pinch_grasp_dry_test.py): take off, grasp with the same
+    approach and grasp control, then lift the object, fly it to a world position, hover, release, return home and land.
     """
 
     def __init__(self):
@@ -20,52 +20,62 @@ class PinchGraspMission(TactileMissionDirector):
 
         # --- Mission-graph constants (from the per-mission YAML) ---
         self.declare_parameter('im.takeoff_altitude', 1.5)  # [m]
-        self.declare_parameter('im.pre_contact_arm_position', [1.57, 0.0, -1.57, -1.57, 0.0, 1.57])  # [rad] q1,q2,q3
-        self.declare_parameter('im.pre_grasp_arm_position', [2.0943, 0.0, -1.0, -2.0943, 0.0, 1.0])
+        self.declare_parameter('im.pre_contact_arm_position', [1.57, 0.0, -1.57, -1.57, 0.0, 1.57])  # [rad] arm position during takeoff
+        self.declare_parameter('im.pre_grasp_arm_position', [2.0943, 0.0, 1.0, -2.0943, 0.0, -1.0])
         self.declare_parameter('im.land_arm_position', [1.57, 0.0, -1.57, -1.57, 0.0, 1.57])  # [rad]
+        # Transport: after the grasp is loaded, lift, fly to a world position and hover there, all while holding the grasp
+        self.declare_parameter('im.grasp_hold_time', 5.0)           # [s] minimum time in control_grasp before lifting
+        self.declare_parameter('im.lift_height', 0.5)               # [m] climb above the grasp position
+        self.declare_parameter('im.lift_speed', 0.1)                # [m/s]
+        self.declare_parameter('im.transport_position', [0.0, 0.0, -1.5])  # [m] x, y, z in the PX4 local frame (NED, z negative up)
+        self.declare_parameter('im.transport_speed', 0.2)           # [m/s]
+        self.declare_parameter('im.transport_hover_time', 3.0)      # [s] hover at the transport position before releasing
+
+        # Make into parameters
+        self.kp_force = 0.02        # [m/s/N] squeeze speed per newton of force error (mean of both tips)
+        self.squeeze_force_ref = 4.0  # [N] final squeeze force the force target ramps up to
+        self.approach_speed = 0.1   # [m/s] speed of each tip towards the object during the approach
+        self.approach_phi = [-np.pi/2, np.pi/2]  # [rad] sensor-axis angle about body x per arm during the approach
+        self.approach_compensate_z = True  # move the drone with the arms' body z drift during the approach
+
+        self.line_alpha = 0.5       # low-pass coefficient of the squeeze direction, per control tick
+        self.contact_loss_time = 0.2  # [s] how long either tip may report no contact before releasing
+
+        # Object orientation hold during the squeeze: opposite tangential tip motion turns the object back to the
+        # face normal latched when the grasp first loaded
+        self.k_rot = 4.0            # [1/s] commanded object rotation rate per rad of orientation error
+        self.v_rot_max = 0.02       # [m/s] maximum tangential tip speed of the orientation hold
+
+        # Squeeze loading: the force target ramps up from the force at first contact, and only while the object holds its
+        # orientation, so the rotation disturbance (which grows with the squeeze force) builds no faster than the
+        # orientation hold corrects it
+        self.force_ramp_rate = 1.0  # [N/s] rate at which the force target rises
+        self.ramp_gate = np.deg2rad(10.0)  # [rad] the force ramp pauses while the orientation error exceeds this
+        self.grasp_load_timeout = 30.0  # [s] release if the grasp is not loaded (ready to lift) within this time
+
+        self.grasp_n = None         # squeeze direction: inward normal of arm 0 on the object (unit)
+        self.grasp_n_ref = None     # face normal latched when both tips first loaded: orientation to hold
+        self.grasp_h = None         # [m] half the contact gap at the latch: lever arm of the tips about the object centre
+        self.force_target = None    # [N] ramped squeeze force target
+        self.lost_ticks = 0
+
+        self.transport_phase = None  # control_grasp sub-phase: hold -> lift -> transport -> hover
+        self.phase_start_time = None
+        self.lift_position = None   # [m] lift target, set when the lift starts
 
         self.takeoff_altitude = self.get_parameter('im.takeoff_altitude').get_parameter_value().double_value
         self.pre_contact_arm_position = list(self.get_parameter('im.pre_contact_arm_position').get_parameter_value().double_array_value)
         self.pre_grasp_arm_position = list(self.get_parameter('im.pre_grasp_arm_position').get_parameter_value().double_array_value)
         self.land_arm_position = list(self.get_parameter('im.land_arm_position').get_parameter_value().double_array_value)
+        self.grasp_hold_time = self.get_parameter('im.grasp_hold_time').get_parameter_value().double_value
+        self.lift_height = self.get_parameter('im.lift_height').get_parameter_value().double_value
+        self.lift_speed = self.get_parameter('im.lift_speed').get_parameter_value().double_value
+        self.transport_position = list(self.get_parameter('im.transport_position').get_parameter_value().double_array_value)
+        self.transport_speed = self.get_parameter('im.transport_speed').get_parameter_value().double_value
+        self.transport_hover_time = self.get_parameter('im.transport_hover_time').get_parameter_value().double_value
 
         self.pub_log_vcmd = self.create_publisher(TwistStamped, "/log/vcmd", 10)
-
-        self.sub_grasp_object = self.create_subscription(PoseStamped, "/mocap/grasp_object/pose", self.grasp_object_callback, 1)
-
-        # Make into parameters
-        self.kp_shear = 0.02
-        self.kp_drift = 0.01
-        self.kp_force = 0.005
-        self.squeeze_force_ref = 4.0
-        self.min_separation = 0.005  # [m] contact points closer than this: nothing between the tips, stop squeezing
-        self.approach_speed = 0.1
-        self.approach_phi = [-np.pi/2, np.pi/2]  # [rad] sensor-axis angle about body x per arm during the approach: horizontal, facing inward
-        self.approach_compensate_z = True  # move the drone with the arms' body z drift during the straight-line approach
-
-        # Follower guidance field: attract to the grasp line, approach along it
-        self.k_lat = 2.0            # [1/s] attraction to the grasp line
-        self.v_app = 0.1            # [m/s] approach speed on the line
-        self.w = 0.02               # [m] lateral error scale at which approach is allowed
-        self.v_max = 0.15           # [m/s] speed cap, per arm
-        self.leader_force_ref = 1.0  # [N] leader presses up to this force, never backs off
-        self.leader_force_max = 3.0  # [N] above this the grasp is aborted (the leader cannot relieve force)
-        self.k_leader = 0.02        # [m/s/N] leader force gain
-        self.v_leader_max = 0.02    # [m/s] leader speed cap
-        self.min_line_force = 0.5   # [N] below this the tactile normal is biased: don't update the line or move the follower
-        self.load_time = 0.2        # [s] leader must be loaded this long before the follower moves
-        self.line_alpha = 0.1       # low-pass coefficient of the grasp line
-        self.follow_timeout = 15.0  # [s]
-        self.contact_loss_time = 0.2  # [s] leader contact-loss debounce
-
-        self.grasp_object_pose = None
-
-        # Leader is the arm that touches first; the other arm follows
-        self.leader = 0
-        self.line_c = None          # grasp line: leader contact point...
-        self.line_n = None          # ...and inward contact normal (unit)
-        self.lost_ticks = 0
-        self.loaded_ticks = 0
+        self.pub_log_force_target = self.create_publisher(Float64, "/log/force_target", 10)  # [N] ramped squeeze force target
 
         self.get_logger().info('Tactile Pinch Grasping mission initialized.')
 
@@ -84,117 +94,140 @@ class PinchGraspMission(TactileMissionDirector):
                 self.state_takeoff(target_altitude=self.takeoff_altitude, next_state="hover_takeoff")
 
             case "hover_takeoff":
-                if not self.got_ref and not self.sim:
-                    self.set_new_ssim_ref(True)  # set the current tactip image as the SSIM reference
-                self.state_hover(duration_sec=2.0, next_state="arms_pregrasp")
+                self.state_hover(duration_sec=2.0, next_state="pre_grasp_config")
 
-            case "go_to_object":
-                # Behaviour: If there is a grasp object position on Mocap, go there and proceed. Else, stay in place and prepare for landing.
-                next_state = "release"
-                if self.grasp_object_pose == None:
-                    self.get_logger().info("No grasp object pose known. Proceeding to state release.")
-                    self.grasp_object_position = [self.vehicle_local_position.x, self.vehicle_local_position.y, self.vehicle_local_position.z, self.vehicle_local_position.heading]
-                else:
-                    self.grasp_object_position = [self.grasp_object_pose.position.x, self.grasp_object_pose.position.y, self.grasp_object_pose.position.z]
-                    next_state = "arms_pregrasp"
-                self.state_move_uam_to_position(target_position=self.grasp_object_position, next_state=next_state)
+            case "pre_grasp_config":
+                self.state_move_arms_joint_position(q_des=self.pre_grasp_arm_position, next_state="wait", state_number=24)
 
-            case "arms_pregrasp":
-                self.state_move_arms_joint_position(q_des=self.pre_grasp_arm_position, next_state="approach_grasp")
+            case "wait":
+                if self.first_state_loop:
+                    self.first_state_loop = False
+                    if not self.sim:
+                        self.set_new_ssim_ref(True) # Get new SSIM reference image
+                self.state_do_nothing(next_state="approach_grasp")
 
             case "approach_grasp":
-                # self.get_logger().info(f"{self.tactip_contact_}")
-                next_state="emergency" # Placeholder, gets reassigned below
+                # Straight-line approach along body y, holding the end effectors horizontal (body z is free). An arm stops
+                # when its tip touches; once both touch, control_grasp loads and stabilizes the grasp.
+                next_state = "control_grasp"
+                transition = False
                 if abs(self.arm_task_positions_[0][1]) < 0.01 or abs(self.arm_task_positions_[1][1]) < 0.01:
                     self.get_logger().info("Transition by approach of center")
-                    next_state="release"
-                    transition = True
-                elif any(self.tactip_contact_):
-                    self.leader = 0 if self.tactip_contact_[0] else 1
-                    self.get_logger().info(f"Transition by contact on {self.leader}")
-                    next_state="approach_follow"
-                    transition = True
-                else:
-                    transition = False
-                # Straight-line approach along body y, holding the end effectors horizontal (body z is free)
-                self.state_move_arms_task_velocity_orientation(v_xy=[0.0, -self.approach_speed, 0.0, self.approach_speed], phi_des=self.approach_phi,
-                                                               compensate_z=self.approach_compensate_z, transition=transition, next_state=next_state, state_number=25)
-
-            case "approach_follow":
-                # Leader presses lightly; once it is loaded, the follower converges to its grasp line and approaches along it
-                l, f = self.leader, 1 - self.leader
-                if self.first_state_loop:
-                    self.line_c, self.line_n = self.contact_line(l)
-                    self.lost_ticks = 0
-                    self.loaded_ticks = 0
-
-                self.lost_ticks = 0 if self.tactip_contact_[l] else self.lost_ticks + 1
-                leader_force = self.tactip_wrench_[l].force.z  # zero without contact
-                if self.tactip_contact_[l] and leader_force > self.min_line_force:
-                    c, n = self.contact_line(l)
-                    if self.loaded_ticks == 0:  # newly loaded: replace the light-contact line
-                        self.line_c, self.line_n = c, n
-                    self.line_c += self.line_alpha * (c - self.line_c)
-                    self.line_n += self.line_alpha * (n - self.line_n)
-                    self.line_n /= np.linalg.norm(self.line_n)
-                    self.loaded_ticks += 1
-                else:
-                    self.loaded_ticks = 0
-                follow = self.loaded_ticks >= self.load_time * self.frequency
-
-                v_f, e_perp = self.guidance_field(self.arm_task_positions_[f], self.line_c, self.line_n)
-                v_cmd = np.zeros(6)
-                v_cmd[l*3 : l*3+3] = min(self.v_leader_max, self.k_leader * max(0.0, self.leader_force_ref - leader_force)) * self.line_n
-                if follow:
-                    v_cmd[f*3 : f*3+3] = v_f
-                self.publish_vcmd(v_cmd)
-                self.get_logger().info(f"[26] Distance to grasp line: {np.linalg.norm(e_perp)*1000:.1f} mm, normal: {np.round(self.line_n, 2)}, leader force: {leader_force:.2f} N, following: {follow}", throttle_duration_sec=0.5)
-
-                next_state = "control_grasp"
-                transition = all(self.tactip_contact_)
-                elapsed = (datetime.datetime.now() - self.state_start_time).total_seconds()
-                if not transition and (self.lost_ticks > self.contact_loss_time * self.frequency or elapsed > self.follow_timeout):
-                    self.get_logger().warn("Leader lost contact or follow timed out, retrying approach")
-                    next_state = "approach_grasp"
-                    transition = True
-                if leader_force > self.leader_force_max and not all(self.tactip_contact_):
-                    self.get_logger().warn(f"Leader force {leader_force:.2f} N too high, releasing")
-                    v_cmd[:] = 0.0
                     next_state = "release"
                     transition = True
-                self.state_move_arms_task_velocity(pdot_des=v_cmd, transition=transition, next_state=next_state, state_number=26)
+                elif all(self.tactip_contact_):
+                    self.get_logger().info("Both tips in contact")
+                    transition = True
+                v0 = 0.0 if self.tactip_contact_[0] else -self.approach_speed
+                v1 = 0.0 if self.tactip_contact_[1] else self.approach_speed
+                self.state_move_arms_task_velocity_orientation(v_xy=[0.0, v0, 0.0, v1], phi_des=self.approach_phi,
+                                                               compensate_z=self.approach_compensate_z, transition=transition, next_state=next_state, state_number=25)
 
-            case "control_grasp": # TODO fly somewhere here
-                # Squeeze along the line between the two contact points, with equal and opposite velocities.
-                # The pushes are collinear (no couple) and cannot translate the object together.
+            case "control_grasp":
+                # Squeeze along the object's face normal, with equal and opposite velocities, so the contact forces are
+                # normal to the faces and need no friction. Arm parameter errors (lengths, flex) leave the tips slightly
+                # out of opposition, and the resulting couple turns the object; nothing in the squeeze resists that.
+                # So, from the moment both tips are loaded (the latch):
+                #  - orientation hold: the face normal at the latch is the reference, and the tips move tangentially in
+                #    opposite directions (dragging the faces by friction) to turn the object back to it. This closes the
+                #    loop on the effect of the misalignment, so the misalignment itself need not be known;
+                #  - force ramp: the squeeze force target rises only while the object holds its orientation.
+                # The grasp control runs unchanged through the transport phases (one state, so the latch is never reset):
+                #  hold      - vehicle holds position until the grasp is loaded and grasp_hold_time has passed
+                #  lift      - climb lift_height above the grasp position
+                #  transport - fly to transport_position
+                #  hover     - hover there for transport_hover_time, then release
                 c0, n0 = self.contact_line(0)
                 c1, n1 = self.contact_line(1)
-                line = c0 - c1  # contact line, arm 1 -> arm 0
-                separation = np.linalg.norm(line)
-                mean_force = (self.tactip_wrench_[0].force.z + self.tactip_wrench_[1].force.z)/2.
+                contact_line = c1 - c0  # tip line, arm 0 -> arm 1
+                contact_distance = np.linalg.norm(contact_line)
+                f0, f1 = self.tactip_wrench_[0].force, self.tactip_wrench_[1].force
+                mean_squeeze_force = (f0.z + f1.z)/2.
+                n = n0 - n1  # the faces are parallel: average both inward normals
+                n /= np.linalg.norm(n) # normalize
 
+                if self.first_state_loop:
+                    self.force_target = mean_squeeze_force  # the ramp starts from the force at first contact
+                    self.lost_ticks = 0
+                    self.grasp_n = n.copy()
+                    self.grasp_n_ref = n.copy()
+                    self.grasp_h = contact_distance/2.
+                    self.transport_phase = "hold"
+                    self.phase_start_time = datetime.datetime.now()
+                    self.get_logger().info(f"[30] Latched object normal {np.round(n, 2)}, contact gap {self.grasp_h*2000:.1f} mm, "
+                                            f"force target {self.force_target:.2f} N")
+
+                self.grasp_n += self.line_alpha * (n - self.grasp_n) # Low pass filter grasp_n
+                self.grasp_n /= np.linalg.norm(self.grasp_n) # normalize grasp_n again
+
+                # Orientation error: angle between the current and the latched normal. Rotation about the normal itself
+                # (the grasp axis) can't be seen from the normals nor driven by the tips.
+                rot_angle = self.calculate_angle(self.grasp_n, self.grasp_n_ref)
+
+                # Force target: ramp up to the squeeze force while the object holds its orientation
+                ramp_paused = rot_angle > self.ramp_gate
+                if not ramp_paused:
+                    self.force_target = min(self.squeeze_force_ref, self.force_target + self.force_ramp_rate/self.frequency)
+
+                # Squeeze controller
+                s = self.kp_force * (self.force_target - mean_squeeze_force)  # >0 closes the grasp
                 v_b_cmd = np.zeros(6)
-                if separation > self.min_separation:
-                    u = line/separation
-                    s = self.kp_force * (self.squeeze_force_ref - mean_force)  # >0 closes the grasp
-                    v_b_cmd[0:3] = -s * u
-                    v_b_cmd[3:6] = s * u
+                v_b_cmd[0:3] = s * self.grasp_n # Command velocity in the direction of the desired exerted force
+                v_b_cmd[3:6] = -s * self.grasp_n
+
+                # Orientation hold: tangential tip velocities that turn the object at omega about its centre, if the faces
+                # stick to the tips (slip or rolling only lowers the effect, never its sign). Needs normal force for friction.
+                if rot_angle > 1e-6:
+                    axis = np.cross(self.grasp_n, self.grasp_n_ref)  # turns the current normal onto the latched one
+                    omega = self.k_rot * rot_angle * axis/np.linalg.norm(axis)
+                    v_rot = np.cross(omega, -self.grasp_h*self.grasp_n)  # arm 0; arm 1 moves the opposite way
+                    v_rot = v_rot * min(1.0, self.v_rot_max/max(np.linalg.norm(v_rot), 1e-9))
+                    v_b_cmd[0:3] += v_rot
+                    v_b_cmd[3:6] -= v_rot
                 self.publish_vcmd(v_b_cmd)
+                self.pub_log_force_target.publish(Float64(data=float(self.force_target)))
 
-                midpoint = (c0 + c1)/2.
-                self.get_logger().info(
-                    f"Contact line to normals: {np.rad2deg(self.calculate_angle(line, -n0)):.1f} | {np.rad2deg(self.calculate_angle(line, n1)):.1f} deg, "
-                    f"separation {separation*1000:.1f} mm, midpoint [{midpoint[0]:.3f}, {midpoint[1]:.3f}, {midpoint[2]:.3f}]", throttle_duration_sec=1.0)
+                self.lost_ticks = 0 if all(self.tactip_contact_) else self.lost_ticks + 1
+                phase_elapsed = (datetime.datetime.now() - self.phase_start_time).total_seconds()
 
+                # Transport phases: each sets the vehicle target; the grasp control above is the same in all of them
                 transition = False
-                self.get_logger().info(f"[30] Grasp force: {self.tactip_wrench_[0].force.z:.2f} N | {self.tactip_wrench_[1].force.z:.2f} N, {(datetime.datetime.now()-self.state_start_time).seconds:.1f}/30 sec", throttle_duration_sec=1.0)
-                if (datetime.datetime.now()-self.state_start_time).seconds > 30.:
-                    transition = True
-                # elif not all(self.tactip_contact_):
-                #     transition = True
-                #     self.get_logger().info(f"Contact lost, payload out of grasp? Transitioning to release.")
+                uam_target, uam_speed = None, self.lift_speed
+                if self.transport_phase == "hold":
+                    loaded = self.force_target >= self.squeeze_force_ref and not ramp_paused
+                    if phase_elapsed > self.grasp_hold_time and loaded:
+                        self.lift_position = self.hover_position[0:3] + np.array([0.0, 0.0, -abs(self.lift_height)])  # NED: up is -z
+                        self.set_transport_phase("lift")
+                    elif phase_elapsed > self.grasp_load_timeout:
+                        self.get_logger().warn(f"[30] Grasp not loaded within {self.grasp_load_timeout:.0f} s, releasing without lifting.")
+                        transition = True
+                if self.transport_phase == "lift":
+                    uam_target = self.lift_position
+                    if self.uam_target_reached(uam_target):
+                        self.set_transport_phase("transport")
+                if self.transport_phase == "transport":
+                    uam_target, uam_speed = self.transport_position, self.transport_speed
+                    if self.uam_target_reached(uam_target):
+                        self.set_transport_phase("hover")
+                if self.transport_phase == "hover":
+                    uam_target = self.transport_position
+                    if (datetime.datetime.now() - self.phase_start_time).total_seconds() > self.transport_hover_time:
+                        self.get_logger().info("[30] Transport done, releasing.")
+                        transition = True
 
-                self.state_move_arms_task_velocity(pdot_des=v_b_cmd, transition=transition, next_state="release", state_number=30)
+                self.get_logger().info(
+                    f"[30] {self.transport_phase} {phase_elapsed:.1f} s | grasp force: {f0.z:.2f} N | {f1.z:.2f} N, "
+                    f"target {self.force_target:.2f} N{' (paused)' if ramp_paused else ''}, object rotation {np.rad2deg(rot_angle):.1f} deg, "
+                    f"contact_distance {contact_distance*1000:.1f} mm, setpoint {np.round(self.hover_position[0:3], 2)}", throttle_duration_sec=1.0)
+
+                if self.lost_ticks > self.contact_loss_time * self.frequency:
+                    self.get_logger().warn(f"[30] Contact lost during {self.transport_phase}, object out of grasp? Transitioning to release.")
+                    v_b_cmd[:] = 0.0
+                    uam_target = None  # hold where we are
+                    transition = True
+
+                self.state_move_arms_task_velocity(pdot_des=v_b_cmd, transition=transition, next_state="release", state_number=30,
+                                                   uam_target=uam_target, uam_speed=uam_speed)
 
             case "release":
                 self.state_move_arms_joint_position(q_des=self.land_arm_position, next_state="go_to_home")
@@ -216,6 +249,11 @@ class PinchGraspMission(TactileMissionDirector):
                 self.get_logger().error(f"Unknown state: {self.FSM_state}")
                 self.transition_to_state(new_state="emergency")
 
+    def set_transport_phase(self, phase):
+        self.get_logger().info(f"[30] Transport phase {self.transport_phase} -> {phase}")
+        self.transport_phase = phase
+        self.phase_start_time = datetime.datetime.now()
+
     def contact_line(self, arm):
         """Grasp line of an arm in contact: contact point and inward unit normal, in body frame."""
         pose = self.tactip_pose_[arm]
@@ -224,17 +262,6 @@ class PinchGraspMission(TactileMissionDirector):
             np.deg2rad(pose.angular.x), np.deg2rad(pose.angular.y),
             pose.linear.x/1000., pose.linear.y/1000., pose.linear.z/1000.)
         return P_BC[:3, 3].copy(), -P_BC[:3, 2]  # inward normal is -z of the contact frame
-
-    def guidance_field(self, p, c, n):
-        """Velocity at p towards the line c + t*n and along -n. Returns (velocity, lateral error)."""
-        e = p - c
-        e_perp = e - np.dot(n, e) * n
-        gate = np.exp(-np.dot(e_perp, e_perp) / self.w**2)
-        return self.saturate(-self.k_lat * e_perp - self.v_app * gate * n), e_perp
-
-    def saturate(self, v):
-        """Cap the speed at v_max, keeping the direction."""
-        return v * min(1.0, self.v_max / max(np.linalg.norm(v), 1e-9))
 
     def calculate_angle(self, v1, v2, axis=None):
         """Angle between v1 and v2 in radians.
@@ -265,9 +292,6 @@ class PinchGraspMission(TactileMissionDirector):
         msg.twist.angular.z = vcmd[5]
         msg.header.stamp = self.get_clock().now().to_msg()
         self.pub_log_vcmd.publish(msg)
-
-    def grasp_object_callback(self, msg):
-        self.grasp_object_pose = msg.pose
 
 
 def main():

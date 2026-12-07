@@ -29,6 +29,13 @@
       pre_contact_arm_position: [1.0472, 0.0, 0.5236, -1.0472, 0.0, -0.5236]  # [rad] q1,q2,q3 (pi/3, 0, pi/6)
       pre_grasp_arm_position: [2.4, 0.0, 2.3, -2.4, 0.0, -2.3]
       land_arm_position: [1.57, 0.0, -1.57, -1.57, 0.0, 1.57]            # [rad]
+      # --- Transport while grasping (control_grasp phases: hold -> lift -> transport -> hover -> release)
+      grasp_hold_time: 5.0                # [s] min time holding the loaded grasp before lifting
+      lift_height: 0.5                    # [m] climb above the grasp position
+      lift_speed: 0.1                     # [m/s]
+      transport_position: [0.0, 0.0, -1.5]  # [m] x, y, z PX4 local frame (NED, z negative up) -- SET BEFORE FLIGHT, within position_clip of home
+      transport_speed: 0.2                # [m/s]
+      transport_hover_time: 3.0           # [s] hover at transport_position before releasing
 
 /tactip_driver:
   ros__parameters:

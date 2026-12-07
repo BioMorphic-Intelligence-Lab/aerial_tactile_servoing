@@ -538,8 +538,12 @@ class UAMStateMachine(Node):
         transition (bool, optional): Set to True to transition to the next state. Default False.
         next_state (str, optional): Next state to transition to after completion. Defaults to 'emergency'.
         state_number (int, optional): Manually specified state number. Defaults to 14.
+        uam_target (list, optional): World position [x, y, z] (local NED) to fly to while the arms move. The vehicle
+            setpoint moves towards it at uam_speed. None holds the position the state was entered at. Defaults to None.
+        uam_speed (float, optional): Speed of the vehicle setpoint towards uam_target [m/s]. Defaults to 0.1.
     """
-    def state_move_arms_task_velocity(self, pdot_des: list, transition: bool=False, next_state: str='emergency', state_number :int=14):
+    def state_move_arms_task_velocity(self, pdot_des: list, transition: bool=False, next_state: str='emergency', state_number :int=14,
+                                      uam_target: list=None, uam_speed: float=0.1):
         self.handle_state(state_number=state_number)
 
         if len(pdot_des) != self.n_arms*3:
@@ -563,7 +567,15 @@ class UAMStateMachine(Node):
             msg.point.y = pdot_des[i*3+1]
             msg.point.z = pdot_des[i*3+2]
             msg.header.stamp = self.get_clock().now().to_msg()
-            self.task_vel_publishers_[i].publish(msg)            
+            self.task_vel_publishers_[i].publish(msg)
+
+        # Vehicle: step the setpoint towards the target at uam_speed, or hold the entry position
+        if uam_target is not None:
+            error = np.asarray(uam_target, dtype=float) - self.hover_position[0:3]
+            distance = np.linalg.norm(error)
+            step = uam_speed / self.frequency
+            self.hover_position[0:3] += error if distance <= step else error * step / distance
+        self.publish_trajectory_position_setpoint(*self.hover_position)
 
         # State transition
         if not self.offboard and self.fcu_on and self.flying:
@@ -573,6 +585,17 @@ class UAMStateMachine(Node):
             for n in range(self.n_arms):
                 self.publish_joint_vel(arm_index=n, qdot_des=[0.0 for x in range(3)])
             self.transition_to_state(new_state=next_state)
+
+    def uam_target_reached(self, uam_target: list, tolerance: float=0.1) -> bool:
+        """True when the vehicle setpoint has reached uam_target and, with a flight controller, the vehicle is within
+        tolerance [m] of it. Without one (sim, dry tests) the vehicle position never updates, so only the setpoint counts."""
+        target = np.asarray(uam_target, dtype=float)
+        if np.linalg.norm(target - self.hover_position[0:3]) > 1e-3:
+            return False
+        if not self.fcu_on:
+            return True
+        position = np.array([self.vehicle_local_position.x, self.vehicle_local_position.y, self.vehicle_local_position.z])
+        return np.linalg.norm(target - position) < tolerance
 
 
     """ Move arms with a body x/y end-effector velocity while holding the end-effector orientation.
