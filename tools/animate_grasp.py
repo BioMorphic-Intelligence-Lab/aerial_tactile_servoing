@@ -24,6 +24,11 @@ Drawn per arm, at its sensor tip:
                 Dashed when Fz < --min-force, where the angle estimate is unreliable.
   black line    contact line between the two contact points (both arms in contact)
 
+Drawn at the midpoint of the contact points during control_grasp, recomputed from the bag as the controller does it:
+  purple arrow, filled     reference normal: the averaged normal latched when both tips first loaded
+  purple arrow, outlined   squeeze direction: the low-passed averaged normal; its angle to the reference is the
+                           object rotation the orientation hold corrects
+
 Arrows are 3D vectors projected onto the view, so a short direction arrow (a unit vector) points out of the plane.
 Times are relative to the first non-wait state (--start/--end too).
 """
@@ -40,6 +45,9 @@ BAG_DIR = Path(__file__).resolve().parents[1] / 'data' / 'rosbags'
 TOPICS = ['/servo/out/state', '/md/state'] + [f'/tactip_{i}/{n}' for i in range(2) for n in ('pose', 'contact', 'wrench')]
 ARM_COLORS = ['#eb6834', '#2a78d6']
 FORCE_COLOR = '#0a8f5b'
+GRASP_COLOR = '#8a4fd8'
+# Controller constants (pinch_grasp_dry_test.py), for recomputing its reference normal and squeeze direction
+CONTROL_GRASP, CONTROL_RATE, MIN_LINE_FORCE, LINE_ALPHA = 30, 100.0, 0.5, 0.1
 INK, INK2, GRID = '#0b0b0b', '#52514e', '#e1e0d9'
 STATES = {0: 'entrypoint', 1: 'wait', 18: 'hold_grasp', 24: 'pre_grasp', 25: 'approach_grasp',
           26: 'approach_follow', 30: 'control_grasp'}
@@ -151,6 +159,39 @@ def compute_frame(bag, t, lengths):
     return arms
 
 
+def grasp_normals(bag, lengths):
+    """Replay the controller's control_grasp normal estimate at its loop rate.
+
+    Returns (times, reference normal, squeeze direction), NaN outside control_grasp and before the latch. Each entry
+    into control_grasp starts over: squeeze along the tip line, latch the averaged normal on the first tick with both
+    forces above MIN_LINE_FORCE, then low-pass the averaged normal while loaded.
+    """
+    ts = np.arange(0., bag.t_end, 1. / CONTROL_RATE)
+    ref, gn = np.full((len(ts), 3), np.nan), np.full((len(ts), 3), np.nan)
+    active, n_ref, n_lp = False, None, None
+    for k, t in enumerate(ts):
+        if int(bag.at('/md/state', t)) != CONTROL_GRASP:
+            active = False
+            continue
+        q = bag.at('/servo/out/state', t)
+        cn = []
+        for i in range(2):  # as contact_line(): no contact check
+            pts, R = arm_points(q[3*i:3*i+3], lengths)
+            cn.append(contact(pts[3], R, bag.at(f'/tactip_{i}/pose', t))[:2])
+        (c0, n0), (c1, n1) = cn
+        if not active:  # first tick of the state
+            active, n_ref, n_lp = True, None, (c1 - c0) / np.linalg.norm(c1 - c0)
+        if bag.at('/tactip_0/wrench', t)[2] > MIN_LINE_FORCE and bag.at('/tactip_1/wrench', t)[2] > MIN_LINE_FORCE:
+            n = (n0 - n1) / np.linalg.norm(n0 - n1)
+            if n_ref is None:
+                n_ref, n_lp = n.copy(), n.copy()
+            n_lp = n_lp + LINE_ALPHA * (n - n_lp)
+            n_lp /= np.linalg.norm(n_lp)
+        if n_ref is not None:
+            ref[k], gn[k] = n_ref, n_lp
+    return ts, ref, gn
+
+
 # --- Bag menu --------------------------------------------------------------------------------
 def find_bags(root):
     """All bags below root, newest first: dicts with path, label, and the required topics without messages."""
@@ -253,6 +294,7 @@ def main():
     from matplotlib.animation import FuncAnimation
 
     bag = Bag(args.bag or select_bag(args.bag_dir))
+    g_ts, g_ref, g_gn = grasp_normals(bag, args.arm_lengths)
     end = bag.t_end if args.end is None else min(args.end, bag.t_end)
     times = np.arange(args.start, end, args.speed / args.fps)
     if len(times) == 0:
@@ -299,7 +341,10 @@ def main():
                 sensor=ax.quiver([0], [0], [0], [0], color=INK2, angles='xy', scale_units='xy', scale=1, width=.0035, zorder=6),
                 normal=ax.quiver([0], [0], [0], [0], color=c, angles='xy', scale_units='xy', scale=1, width=.008, zorder=7),
                 force=ax.quiver([0], [0], [0], [0], color=FORCE_COLOR, angles='xy', scale_units='xy', scale=1, width=.005, zorder=8)))
-        art.append((line, per))
+        ref_q = ax.quiver([0], [0], [0], [0], color=GRASP_COLOR, angles='xy', scale_units='xy', scale=1, width=.008, zorder=9)
+        gn_q = ax.quiver([0], [0], [0], [0], facecolor='none', edgecolor=GRASP_COLOR, linewidth=1.5, angles='xy',
+                         scale_units='xy', scale=1, width=.008, zorder=10)
+        art.append((line, per, ref_q, gn_q))
     full_t = np.linspace(times[0], times[-1], 1500)
     forces = [np.array([bag.at(f'/tactip_{i}/wrench', t) if bag.at(f'/tactip_{i}/contact', t) else [np.nan] * 3
                         for t in full_t]) for i in range(2)]
@@ -313,6 +358,8 @@ def main():
     axes[0].plot([], [], color=FORCE_COLOR, lw=2.5, label=f'force on object ({mm_per_n:.0f} mm/N)')
     axes[0].plot([], [], color=INK2, lw=2, label='contact plane')
     axes[0].plot([], [], color=INK, lw=1.5, ls=(0, (4, 3)), label='contact line')
+    axes[0].plot([], [], color=GRASP_COLOR, lw=3.5, label='reference normal (filled)')
+    axes[0].plot([], [], color=GRASP_COLOR, lw=1.2, label='squeeze direction (outlined)')
     axes[0].legend(loc='lower left', fontsize=8, framealpha=.9, ncol=2)
 
     for i, c in enumerate(ARM_COLORS):
@@ -338,12 +385,22 @@ def main():
         arms = compute_frame(bag, t, args.arm_lengths)
         both = all(a['touch'] for a in arms)
         u = arms[0]['c'] - arms[1]['c'] if both else None  # arm 1 -> arm 0
-        for (line, per), (_, _, ih, iv) in zip(art, VIEWS):
+        kg = np.clip(np.searchsorted(g_ts, t, side='right') - 1, 0, len(g_ts) - 1)
+        n_ref, n_gn = g_ref[kg], g_gn[kg]
+        show_g = both and not np.isnan(n_ref[0])
+        for (line, per, ref_q, gn_q), (_, _, ih, iv) in zip(art, VIEWS):
             pick = lambda p: (p[ih] * 1e3, p[iv] * 1e3)
             if both:
                 line.set_data(*zip(pick(arms[0]['c']), pick(arms[1]['c'])))
             else:
                 line.set_data([], [])
+            ref_q.set_visible(show_g)
+            gn_q.set_visible(show_g)
+            if show_g:
+                mid = pick((arms[0]['c'] + arms[1]['c']) / 2)
+                for q, n in ((ref_q, n_ref), (gn_q, n_gn)):
+                    q.set_offsets([mid])
+                    q.set_UVC([n[ih] * L_ARROW * 1.4], [n[iv] * L_ARROW * 1.4])
             for i, (a, g) in enumerate(zip(arms, per)):
                 tip = pick(a['pts'][3])
                 links = a['pts'][2:] if iv == 0 else a['pts']  # top view: last link only
@@ -379,6 +436,8 @@ def main():
         if both:
             rows[0] += f"     normals: {angle(arms[0]['n'], -arms[1]['n']):5.1f} deg from opposing"
             rows[1] += f"     contact line to normal: arm 0 {angle(u, -arms[0]['n']):5.1f}, arm 1 {angle(u, arms[1]['n']):5.1f} deg"
+        if not np.isnan(n_ref[0]):
+            rows.append(f"object rotation (squeeze direction to reference): {angle(n_gn, n_ref):5.1f} deg")
         info.set_text('\n'.join(rows))
 
     def compute_tip(t, i):
