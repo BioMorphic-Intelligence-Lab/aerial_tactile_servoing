@@ -163,7 +163,7 @@ class PinchGraspMission(TactileMissionDirector):
                     transition = True
                 self.state_move_arms_task_velocity(pdot_des=v_cmd, transition=transition, next_state=next_state, state_number=26)
 
-            case "control_grasp": # TODO fly somewhere here
+            case "control_grasp":
                 # Squeeze along the object's face normal, with equal and opposite velocities, so the contact forces are
                 # normal to the faces and need no friction. Arm parameter errors (lengths, flex) leave the tips slightly
                 # out of opposition, and the resulting couple turns the object; nothing in the squeeze resists that.
@@ -238,13 +238,23 @@ class PinchGraspMission(TactileMissionDirector):
                     v_b_cmd[3:6] -= v_rot
                 self.publish_vcmd(v_b_cmd)
 
+<<<<<<< HEAD
+=======
+                # Shear over normal force per tip, for logging
+>>>>>>> ed1d7e7 (Merged fiels)
                 self.lost_ticks = 0 if all(self.tactip_contact_) else self.lost_ticks + 1
                 elapsed = (datetime.datetime.now()-self.state_start_time).total_seconds()
 
                 self.get_logger().info(
+<<<<<<< HEAD
                     f"[30] Grasp force: {f0.z:.2f} N | {f1.z:.2f} N, target {self.force_target:.2f} N{' (paused)' if ramp_paused else ''}, "
                     f"object rotation {np.rad2deg(rot_angle):.1f} deg, "
                     f"q1 current rise {np.round(current_rise)} mA, separation {separation*1000:.1f} mm, "
+=======
+                    f"[30] Grasp force: {f0.z:.2f} N | {f1.z:.2f} N, "
+                    f"tip line vs normal {np.rad2deg(self.calculate_angle(line, self.grasp_n)):.1f} deg, "
+                    f"object rotation {np.rad2deg(rot_angle):.1f} deg {np.round(np.rad2deg(rot_err), 1)}, separation {separation*1000:.1f} mm, "
+>>>>>>> ed1d7e7 (Merged fiels)
                     f"{elapsed:.1f}/30 sec", throttle_duration_sec=1.0)
 
                 transition = False
