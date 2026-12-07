@@ -157,7 +157,7 @@ class PinchGraspMission(TactileMissionDirector):
 
                 self.get_logger().info(
                     f"[30] Grasp force: {f0.z:.2f} N | {f1.z:.2f} N, target {self.force_target:.2f} N{' (paused)' if ramp_paused else ''}, "
-                    f"object rotation {np.rad2deg(rot_angle):.1f} deg, "                    f"q1 current rise {np.round(current_rise)} mA, separation {separation*1000:.1f} mm, "
+                    f"object rotation {np.rad2deg(rot_angle):.1f} deg, "                    
                     f"separation {separation*1000:.1f} mm, "
                     f"{elapsed:.1f}/30 sec", throttle_duration_sec=1.0)
 
