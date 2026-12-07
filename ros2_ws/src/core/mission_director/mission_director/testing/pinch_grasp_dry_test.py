@@ -100,30 +100,26 @@ class PinchGraspMission(TactileMissionDirector):
                 #  - force ramp: the squeeze force target rises only while the object holds its orientation.
                 c0, n0 = self.contact_line(0)
                 c1, n1 = self.contact_line(1)
-                line = c1 - c0  # tip line, arm 0 -> arm 1
-                separation = np.linalg.norm(line)
+                contact_line = c1 - c0  # tip line, arm 0 -> arm 1
+                contact_distance = np.linalg.norm(contact_line)
                 f0, f1 = self.tactip_wrench_[0].force, self.tactip_wrench_[1].force
-                mean_force = (f0.z + f1.z)/2.
-                loaded = f0.z > self.min_line_force and f1.z > self.min_line_force
+                mean_squeeze_force = (f0.z + f1.z)/2.
 
                 if self.first_state_loop:
-                    self.grasp_n = line/separation  # until both normals are reliable, squeeze along the tip line
+                    self.grasp_n = contact_line/contact_distance  # until both normals are reliable, squeeze along the tip line
                     self.grasp_n_ref = None
-                    self.force_target = mean_force  # the ramp starts from the force at first contact
+                    self.force_target = mean_squeeze_force  # the ramp starts from the force at first contact
                     self.lost_ticks = 0
-                if loaded:
-                    n = n0 - n1  # the faces are parallel: average both inward normals
-                    n /= np.linalg.norm(n)
-                    if self.grasp_n_ref is None:  # first loaded tick: latch
-                        self.grasp_n = n.copy()
-                        self.grasp_n_ref = n.copy()
-                        # Lever arm from the latch, when the load is light: under load the arms flex and the contact gap
-                        # from forward kinematics shrinks far below the object's width
-                        self.grasp_h = separation/2.
-                        self.get_logger().info(f"[30] Latched object normal {np.round(n, 2)}, contact gap {self.grasp_h*2000:.1f} mm, "
-                                               f"force target {self.force_target:.2f} N")
-                    self.grasp_n += self.line_alpha * (n - self.grasp_n)
-                    self.grasp_n /= np.linalg.norm(self.grasp_n)
+                    self.grasp_n = n.copy()
+                    self.grasp_n_ref = n.copy()
+                    self.grasp_h = contact_distance/2.
+                    self.get_logger().info(f"[30] Latched object normal {np.round(n, 2)}, contact gap {self.grasp_h*2000:.1f} mm, "
+                                            f"force target {self.force_target:.2f} N")
+
+                n = n0 - n1  # the faces are parallel: average both inward normals
+                n /= np.linalg.norm(n) # normalize
+                self.grasp_n += self.line_alpha * (n - self.grasp_n)
+                self.grasp_n /= np.linalg.norm(self.grasp_n)
 
                 # Orientation error: angle between the current and the latched normal. Rotation about the normal itself
                 # (the grasp axis) can't be seen from the normals nor driven by the tips.
@@ -134,21 +130,22 @@ class PinchGraspMission(TactileMissionDirector):
                 if not ramp_paused:
                     self.force_target = min(self.squeeze_force_ref, self.force_target + self.force_ramp_rate/self.frequency)
 
-                # Squeeze
-                s = self.kp_force * (self.force_target - mean_force)  # >0 closes the grasp
+                # Squeeze controller
+                s = self.kp_force * (self.force_target - mean_squeeze_force)  # >0 closes the grasp
                 v_b_cmd = np.zeros(6)
-                v_b_cmd[0:3] = s * self.grasp_n
+                v_b_cmd[0:3] = s * self.grasp_n # Command velocity in the direction of the desired exerted force
                 v_b_cmd[3:6] = -s * self.grasp_n
 
                 # Orientation hold: tangential tip velocities that turn the object at omega about its centre, if the faces
                 # stick to the tips (slip or rolling only lowers the effect, never its sign). Needs normal force for friction.
-                if loaded and rot_angle > 1e-6:  # loaded implies latched; no axis at zero error
+                if rot_angle > 1e-6:
                     axis = np.cross(self.grasp_n, self.grasp_n_ref)  # turns the current normal onto the latched one
                     omega = self.k_rot * rot_angle * axis/np.linalg.norm(axis)
                     v_rot = np.cross(omega, -self.grasp_h*self.grasp_n)  # arm 0; arm 1 moves the opposite way
                     v_rot = v_rot * min(1.0, self.v_rot_max/max(np.linalg.norm(v_rot), 1e-9))
                     v_b_cmd[0:3] += v_rot
                     v_b_cmd[3:6] -= v_rot
+                    self.pub_log_v_rot.publish()
                 self.publish_vcmd(v_b_cmd)
                 self.pub_log_force_target.publish(Float64(data=float(self.force_target)))
 
@@ -158,7 +155,7 @@ class PinchGraspMission(TactileMissionDirector):
                 self.get_logger().info(
                     f"[30] Grasp force: {f0.z:.2f} N | {f1.z:.2f} N, target {self.force_target:.2f} N{' (paused)' if ramp_paused else ''}, "
                     f"object rotation {np.rad2deg(rot_angle):.1f} deg, "
-                    f"separation {separation*1000:.1f} mm, "
+                    f"contact_distance {contact_distance*1000:.1f} mm, "
                     f"{elapsed:.1f}/30 sec", throttle_duration_sec=1.0)
 
                 transition = False
