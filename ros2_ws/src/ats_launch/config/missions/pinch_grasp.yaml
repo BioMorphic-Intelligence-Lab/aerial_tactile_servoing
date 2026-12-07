@@ -33,7 +33,7 @@
       grasp_hold_time: 5.0                # [s] min time holding the loaded grasp before lifting
       lift_height: 0.5                    # [m] climb above the grasp position
       lift_speed: 0.1                     # [m/s]
-      transport_position: [0.0, 0.0, -1.5]  # [m] x, y, z PX4 local frame (NED, z negative up) -- SET BEFORE FLIGHT, within position_clip of home
+      transport_position: [-1.0, 0.0, -1.5]  # [m] x, y, z PX4 local frame (NED, z negative up) -- SET BEFORE FLIGHT, within position_clip of home
       transport_speed: 0.2                # [m/s]
       transport_hover_time: 3.0           # [s] hover at transport_position before releasing
 
@@ -44,7 +44,7 @@
     ssim_contact_thresholds: [0.8, 0.8]
     model_names: ['simple_cnn_B1', 'simple_cnn_B2']
     frequency: 0.
-    fake_data: false
+    fake_data: true
     verbose: false
     test_model_time: false
     backend: 'rknn'

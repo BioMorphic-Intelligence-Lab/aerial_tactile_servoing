@@ -2,7 +2,7 @@ import datetime
 import numpy as np
 
 
-from geometry_msgs.msg import TwistStamped
+from geometry_msgs.msg import TwistStamped, PoseStamped
 from std_msgs.msg import Float64
 from mission_director.base_classes.tactile_mission_director import TactileMissionDirector, run_mission
 
@@ -34,7 +34,7 @@ class PinchGraspMission(TactileMissionDirector):
         # Make into parameters
         self.kp_force = 0.02        # [m/s/N] squeeze speed per newton of force error (mean of both tips)
         self.squeeze_force_ref = 4.0  # [N] final squeeze force the force target ramps up to
-        self.approach_speed = 0.1   # [m/s] speed of each tip towards the object during the approach
+        self.approach_speed = 0.05   # [m/s] speed of each tip towards the object during the approach
         self.approach_phi = [-np.pi/2, np.pi/2]  # [rad] sensor-axis angle about body x per arm during the approach
         self.approach_compensate_z = True  # move the drone with the arms' body z drift during the approach
 
@@ -62,6 +62,13 @@ class PinchGraspMission(TactileMissionDirector):
         self.transport_phase = None  # control_grasp sub-phase: hold -> lift -> transport -> hover
         self.phase_start_time = None
         self.lift_position = None   # [m] lift target, set when the lift starts
+
+        self.grasp_object_pose = PoseStamped().pose
+        self.grasp_object_pose.position.x = 1.0
+        self.grasp_object_pose.position.y = 1.0
+        self.grasp_object_pose.position.z = -0.1
+
+        self.sub_grasp_object = self.create_subscription(PoseStamped, "/mocap/grasp_object/pose", self.grasp_object_callback, 1)
 
         self.takeoff_altitude = self.get_parameter('im.takeoff_altitude').get_parameter_value().double_value
         self.pre_contact_arm_position = list(self.get_parameter('im.pre_contact_arm_position').get_parameter_value().double_array_value)
@@ -94,17 +101,24 @@ class PinchGraspMission(TactileMissionDirector):
                 self.state_takeoff(target_altitude=self.takeoff_altitude, next_state="hover_takeoff")
 
             case "hover_takeoff":
-                self.state_hover(duration_sec=2.0, next_state="pre_grasp_config")
+                if not self.got_ref and not self.sim:
+                    self.set_new_ssim_ref(True)  # set the current tactip image as the SSIM reference
+                self.state_hover(duration_sec=2.0, next_state="go_to_object")
+
+
+            case "go_to_object":
+                # Behaviour: If there is a grasp object position on Mocap, go there and proceed. Else, stay in place and prepare for landing.
+                next_state = "release"
+                if self.grasp_object_pose == None:
+                    self.get_logger().info("No grasp object pose known. Proceeding to state release.")
+                    self.grasp_object_position = [self.vehicle_local_position.x, self.vehicle_local_position.y, self.vehicle_local_position.z, self.vehicle_local_position.heading]
+                else:
+                    self.grasp_object_position = [self.grasp_object_pose.position.x, self.grasp_object_pose.position.y, self.grasp_object_pose.position.z-1.0]
+                    next_state = "pre_grasp_config"
+                self.state_move_uam_to_position(target_position=self.grasp_object_position, next_state=next_state)
 
             case "pre_grasp_config":
-                self.state_move_arms_joint_position(q_des=self.pre_grasp_arm_position, next_state="wait", state_number=24)
-
-            case "wait":
-                if self.first_state_loop:
-                    self.first_state_loop = False
-                    if not self.sim:
-                        self.set_new_ssim_ref(True) # Get new SSIM reference image
-                self.state_do_nothing(next_state="approach_grasp")
+                self.state_move_arms_joint_position(q_des=self.pre_grasp_arm_position, next_state="approach_grasp", state_number=24)
 
             case "approach_grasp":
                 # Straight-line approach along body y, holding the end effectors horizontal (body z is free). An arm stops
@@ -292,6 +306,10 @@ class PinchGraspMission(TactileMissionDirector):
         msg.twist.angular.z = vcmd[5]
         msg.header.stamp = self.get_clock().now().to_msg()
         self.pub_log_vcmd.publish(msg)
+
+    def grasp_object_callback(self, msg):
+        self.grasp_object_pose = msg.pose
+
 
 
 def main():
