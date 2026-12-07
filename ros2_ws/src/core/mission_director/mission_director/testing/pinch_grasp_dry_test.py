@@ -2,7 +2,7 @@ import datetime
 import numpy as np
 
 
-from geometry_msgs.msg import TwistStamped
+from geometry_msgs.msg import TwistStamped, Vector3Stamped
 from mission_director.base_classes.tactile_mission_director import TactileMissionDirector, run_mission
 
 # TODO: Add enum class for state numbers
@@ -48,11 +48,19 @@ class PinchGraspMission(TactileMissionDirector):
         self.follow_timeout = 15.0  # [s]
         self.contact_loss_time = 0.2  # [s] contact-loss debounce
 
+        # Object orientation hold during the squeeze: opposite tangential tip motion turns the object back to the
+        # face normal latched when the grasp first loaded
+        self.k_rot = 2.0            # [1/s] object rotation rate per rad of orientation error
+        self.rot_deadband = np.deg2rad(2.0)   # [rad] ignore smaller errors (normal estimate noise)
+        self.v_rot_max = 0.02       # [m/s] tangential tip speed cap
+        self.max_rot_error = np.deg2rad(20.0)  # [rad] object turned further than this: grasp lost, release (the TacTip angle estimate seems to saturate near 25 deg)
+
         # Leader is the arm that touches first; the other arm follows
         self.leader = 0
         self.line_c = None          # grasp line: leader contact point...
         self.line_n = None          # ...and inward contact normal (unit)
         self.grasp_n = None         # squeeze direction: inward normal of arm 0 on the object (unit)
+        self.grasp_n_ref = None     # face normal latched when both tips first loaded: orientation to hold
         self.lost_ticks = 0
         self.loaded_ticks = 0
 
@@ -62,6 +70,7 @@ class PinchGraspMission(TactileMissionDirector):
         self.land_arm_position = list(self.get_parameter('im.land_arm_position').get_parameter_value().double_array_value)
 
         self.pub_log_vcmd = self.create_publisher(TwistStamped, "/log/vcmd", 10)
+        self.pub_log_rot = self.create_publisher(Vector3Stamped, "/log/grasp_rot_error", 10)  # rotation vector [rad], body frame
 
         self.get_logger().info('Tactile Pinch Grasping mission initialized.')
 
@@ -146,23 +155,31 @@ class PinchGraspMission(TactileMissionDirector):
                 self.state_move_arms_task_velocity(pdot_des=v_cmd, transition=transition, next_state=next_state, state_number=26)
 
             case "control_grasp": # TODO fly somewhere here
-                # Squeeze along the object's face normal, with equal and opposite velocities. The contact forces are then
-                # normal to the faces and need no friction; offset between the tips gives a couple that turns the object
-                # back until its normal lines up with the tip line. Squeezing along the tip line instead lets the object
-                # yaw until the tips slide off it at the friction limit.
+                # Squeeze along the object's face normal, with equal and opposite velocities, so the contact forces are
+                # normal to the faces and need no friction. On its own this leaves the object's orientation free: the
+                # couple from any offset between the tips turns it, and the squeeze direction follows. So the face normal
+                # is latched when both tips first load, and the tips move tangentially in opposite directions (dragging
+                # the faces by friction) to turn the object back to it.
                 c0, n0 = self.contact_line(0)
                 c1, n1 = self.contact_line(1)
                 line = c1 - c0  # tip line, arm 0 -> arm 1
                 separation = np.linalg.norm(line)
                 f0, f1 = self.tactip_wrench_[0].force, self.tactip_wrench_[1].force
                 mean_force = (f0.z + f1.z)/2.
+                loaded = f0.z > self.min_line_force and f1.z > self.min_line_force
 
                 if self.first_state_loop:
                     self.grasp_n = line/separation  # until both normals are reliable, squeeze along the tip line
+                    self.grasp_n_ref = None
                     self.lost_ticks = 0
-                if f0.z > self.min_line_force and f1.z > self.min_line_force:
+                if loaded:
                     n = n0 - n1  # the faces are parallel: average both inward normals
-                    self.grasp_n += self.line_alpha * (n/np.linalg.norm(n) - self.grasp_n)
+                    n /= np.linalg.norm(n)
+                    if self.grasp_n_ref is None:  # first loaded tick: hold the object at this orientation
+                        self.grasp_n = n.copy()
+                        self.grasp_n_ref = n.copy()
+                        self.get_logger().info(f"[30] Latched object normal {np.round(n, 2)}")
+                    self.grasp_n += self.line_alpha * (n - self.grasp_n)
                     self.grasp_n /= np.linalg.norm(self.grasp_n)
 
                 v_b_cmd = np.zeros(6)
@@ -170,7 +187,27 @@ class PinchGraspMission(TactileMissionDirector):
                     s = self.kp_force * (self.squeeze_force_ref - mean_force)  # >0 closes the grasp
                     v_b_cmd[0:3] = s * self.grasp_n
                     v_b_cmd[3:6] = -s * self.grasp_n
+
+                # Orientation hold: rotation vector that turns the current normal back onto the latched one. Rotation
+                # about the normal itself (the grasp axis) can't be seen from the normals nor driven by the tips.
+                rot_err = np.zeros(3)
+                rot_angle = 0.0
+                if self.grasp_n_ref is not None:
+                    rot_angle = self.calculate_angle(self.grasp_n, self.grasp_n_ref)
+                    axis = np.cross(self.grasp_n, self.grasp_n_ref)
+                    if np.linalg.norm(axis) > 1e-9:
+                        rot_err = rot_angle * axis/np.linalg.norm(axis)
+                    if loaded and rot_angle > self.rot_deadband:  # needs normal force for friction
+                        omega = self.k_rot * (rot_angle - self.rot_deadband) * rot_err/rot_angle
+                        # Lever arms from the object's centre to each contact, along the face normal (the measured tip
+                        # line carries the kinematic offset errors, its component along the normal does not)
+                        h = max(np.dot(line, self.grasp_n), self.min_separation)/2.
+                        v_rot = np.cross(omega, -h*self.grasp_n)  # arm 0; arm 1 moves the opposite way
+                        v_rot = v_rot * min(1.0, self.v_rot_max/max(np.linalg.norm(v_rot), 1e-9))
+                        v_b_cmd[0:3] += v_rot
+                        v_b_cmd[3:6] -= v_rot
                 self.publish_vcmd(v_b_cmd)
+                self.publish_rot_error(rot_err)
 
                 # Shear over normal force per tip, for logging
                 shear_ratio = [np.hypot(f.x, f.y)/f.z if f.z > self.min_line_force else 0.0 for f in (f0, f1)]
@@ -179,12 +216,17 @@ class PinchGraspMission(TactileMissionDirector):
 
                 self.get_logger().info(
                     f"[30] Grasp force: {f0.z:.2f} N | {f1.z:.2f} N, shear ratio {shear_ratio[0]:.2f} | {shear_ratio[1]:.2f}, "
-                    f"object yaw {np.rad2deg(self.calculate_angle(line, self.grasp_n)):.1f} deg, separation {separation*1000:.1f} mm, "
+                    f"tip line vs normal {np.rad2deg(self.calculate_angle(line, self.grasp_n)):.1f} deg, "
+                    f"object rotation {np.rad2deg(rot_angle):.1f} deg {np.round(np.rad2deg(rot_err), 1)}, separation {separation*1000:.1f} mm, "
                     f"{elapsed:.1f}/30 sec", throttle_duration_sec=1.0)
 
                 transition = False
                 if self.lost_ticks > self.contact_loss_time * self.frequency:
                     self.get_logger().warn("Contact lost, object out of grasp? Transitioning to release.")
+                    v_b_cmd[:] = 0.0
+                    transition = True
+                elif rot_angle > self.max_rot_error:
+                    self.get_logger().warn(f"Object turned {np.rad2deg(rot_angle):.1f} deg in the grasp. Transitioning to release.")
                     v_b_cmd[:] = 0.0
                     transition = True
                 elif elapsed > 30.:
@@ -255,6 +297,12 @@ class PinchGraspMission(TactileMissionDirector):
         msg.twist.angular.z = vcmd[5]
         msg.header.stamp = self.get_clock().now().to_msg()
         self.pub_log_vcmd.publish(msg)
+
+    def publish_rot_error(self, rot_err):
+        msg = Vector3Stamped()
+        msg.vector.x, msg.vector.y, msg.vector.z = (float(v) for v in rot_err)
+        msg.header.stamp = self.get_clock().now().to_msg()
+        self.pub_log_rot.publish(msg)
 
 
 def main():
