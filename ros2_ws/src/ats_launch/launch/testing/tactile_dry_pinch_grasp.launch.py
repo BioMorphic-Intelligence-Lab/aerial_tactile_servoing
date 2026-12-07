@@ -32,7 +32,7 @@ def generate_launch_description():
                 launch_arguments={
                     "md_executable": "pinch_grasp_dry_test",
                     "mission_params": os.path.join(pkg, "config", "testing", "dry_pinch_grasp.yaml"),
-                    "rosbag_prefix": "dry_pinch_grasp_sim",
+                    "rosbag_prefix": "dry_pinch_grasp",
                     "morphology": "dual_arm",
                     "sim": "false", # 1 for single arm, 2 for dual arm, 0 for no sim
                     "fcu_on": "false",  # no flight controller in sim (also forced by the base class)

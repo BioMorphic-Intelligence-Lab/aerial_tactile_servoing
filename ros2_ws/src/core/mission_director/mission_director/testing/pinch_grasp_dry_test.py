@@ -28,8 +28,7 @@ class PinchGraspMission(TactileMissionDirector):
         self.approach_speed = 0.1   # [m/s] speed of each tip towards the object during the approach
         self.approach_phi = [-np.pi/2, np.pi/2]  # [rad] sensor-axis angle about body x per arm during the approach
 
-        self.min_line_force = 0.5   # [N] both tips must exceed this for the grasp to count as loaded (latch, normal update, orientation hold)
-        self.line_alpha = 0.1       # low-pass coefficient of the squeeze direction, per control tick
+        self.line_alpha = 0.5       # low-pass coefficient of the squeeze direction, per control tick
         self.contact_loss_time = 0.2  # [s] how long either tip may report no contact before releasing
 
         # Object orientation hold during the squeeze: opposite tangential tip motion turns the object back to the
@@ -104,6 +103,8 @@ class PinchGraspMission(TactileMissionDirector):
                 contact_distance = np.linalg.norm(contact_line)
                 f0, f1 = self.tactip_wrench_[0].force, self.tactip_wrench_[1].force
                 mean_squeeze_force = (f0.z + f1.z)/2.
+                n = n0 - n1  # the faces are parallel: average both inward normals
+                n /= np.linalg.norm(n) # normalize
 
                 if self.first_state_loop:
                     self.grasp_n = contact_line/contact_distance  # until both normals are reliable, squeeze along the tip line
@@ -116,10 +117,8 @@ class PinchGraspMission(TactileMissionDirector):
                     self.get_logger().info(f"[30] Latched object normal {np.round(n, 2)}, contact gap {self.grasp_h*2000:.1f} mm, "
                                             f"force target {self.force_target:.2f} N")
 
-                n = n0 - n1  # the faces are parallel: average both inward normals
-                n /= np.linalg.norm(n) # normalize
-                self.grasp_n += self.line_alpha * (n - self.grasp_n)
-                self.grasp_n /= np.linalg.norm(self.grasp_n)
+                self.grasp_n += self.line_alpha * (n - self.grasp_n) # Low pass filter grasp_n
+                self.grasp_n /= np.linalg.norm(self.grasp_n) # normalize grasp_n again
 
                 # Orientation error: angle between the current and the latched normal. Rotation about the normal itself
                 # (the grasp axis) can't be seen from the normals nor driven by the tips.
@@ -145,7 +144,6 @@ class PinchGraspMission(TactileMissionDirector):
                     v_rot = v_rot * min(1.0, self.v_rot_max/max(np.linalg.norm(v_rot), 1e-9))
                     v_b_cmd[0:3] += v_rot
                     v_b_cmd[3:6] -= v_rot
-                    self.pub_log_v_rot.publish()
                 self.publish_vcmd(v_b_cmd)
                 self.pub_log_force_target.publish(Float64(data=float(self.force_target)))
 
