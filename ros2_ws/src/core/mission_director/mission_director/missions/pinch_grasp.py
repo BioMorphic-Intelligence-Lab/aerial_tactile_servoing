@@ -37,6 +37,9 @@ class PinchGraspMission(TactileMissionDirector):
         self.approach_speed = 0.05   # [m/s] speed of each tip towards the object during the approach
         self.approach_phi = [-np.pi/2, np.pi/2]  # [rad] sensor-axis angle about body x per arm during the approach
         self.approach_compensate_z = True  # move the drone with the arms' body z drift during the approach
+        self.go_above_speed = 0.3   # [m/s] vehicle setpoint speed flying to above the object
+        self.descend_speed = 0.1    # [m/s] vehicle setpoint speed descending onto the object
+        self.go_home_speed = 0.3    # [m/s] vehicle setpoint speed flying back home
 
         self.line_alpha = 0.5       # low-pass coefficient of the squeeze direction, per control tick
         self.contact_loss_time = 0.2  # [s] how long either tip may report no contact before releasing
@@ -118,7 +121,7 @@ class PinchGraspMission(TactileMissionDirector):
                 else:
                     self.grasp_object_position = [self.grasp_object_pose.position.x, self.grasp_object_pose.position.y, self.grasp_object_pose.position.z - 1.0]
                     next_state = "descend_to_object"
-                self.state_move_uam_to_position(target_position=self.grasp_object_position, next_state=next_state)
+                self.state_move_uam_to_position(target_position=self.grasp_object_position, next_state=next_state, speed=self.go_above_speed)
 
             case "descend_to_object":
                 # Behaviour: If there is a grasp object position on Mocap, go there and proceed. Else, stay in place and prepare for landing.
@@ -129,7 +132,7 @@ class PinchGraspMission(TactileMissionDirector):
                 else:
                     self.grasp_object_position = [self.grasp_object_pose.position.x, self.grasp_object_pose.position.y, self.grasp_object_pose.position.z - self.pre_grasp_tip_z]
                     next_state = "pre_grasp_config"
-                self.state_move_uam_to_position(target_position=self.grasp_object_position, next_state=next_state)
+                self.state_move_uam_to_position(target_position=self.grasp_object_position, next_state=next_state, speed=self.descend_speed)
 
             case "pre_grasp_config":
                 self.state_move_arms_joint_position(q_des=self.pre_grasp_arm_position, next_state="approach_grasp", state_number=24)
@@ -265,7 +268,7 @@ class PinchGraspMission(TactileMissionDirector):
                 self.state_move_arms_joint_position(q_des=self.land_arm_position, next_state="go_to_home")
 
             case "go_to_home":
-                self.state_move_uam_to_position(target_position=self.home_position, next_state="land")
+                self.state_move_uam_to_position(target_position=self.home_position, next_state="land", speed=self.go_home_speed)
 
             case "land":
                 self.state_land(next_state="done")

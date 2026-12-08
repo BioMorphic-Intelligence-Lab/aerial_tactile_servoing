@@ -676,17 +676,31 @@ class UAMStateMachine(Node):
     Args:
         target_position (list): Target position as [x, y, z, heading]. Heading is optional and will be kept constant if not provided.
         next_state (str, optional): Next state to transition to after completion. Defaults to 'emergency'.
+        speed (float, optional): Speed [m/s] at which the position setpoint moves towards the target. None sends the
+            target directly, so PX4 closes the gap at its own velocity limits. Defaults to None.
     """
-    def state_move_uam_to_position(self, target_position: list, next_state='emergency'):
+    def state_move_uam_to_position(self, target_position: list, next_state='emergency', speed: float=None):
         self.handle_state(state_number=15)
 
         # First state loop
         if self.first_state_loop:
-            self.get_logger().info(f'[15] Moving UAM to position: {target_position}')
+            self.running_position[0] = self.vehicle_local_position.x
+            self.running_position[1] = self.vehicle_local_position.y
+            self.running_position[2] = self.vehicle_local_position.z
+            self.get_logger().info(f'[15] Moving UAM to position: {target_position} at speed {speed} m/s')
             self.first_state_loop = False
         if len(target_position) == 3:
             target_position.append(self.vehicle_local_position.heading)  # Keep current heading if not provided
-        self.publish_trajectory_position_setpoint(*target_position)
+        if speed is None:
+            self.publish_trajectory_position_setpoint(*target_position)
+        else:
+            # Step the setpoint towards the target at speed; heading goes to the target directly
+            step_error = np.asarray(target_position[0:3], dtype=float) - self.running_position[0:3]
+            distance = np.linalg.norm(step_error)
+            step = speed / self.frequency
+            self.running_position[0:3] += step_error if distance <= step else step_error * step / distance
+            self.running_position[3] = target_position[3]
+            self.publish_trajectory_position_setpoint(*self.running_position)
         # Calculate euclidean distance between current and target positions
         current_position = np.array([self.vehicle_local_position.x, self.vehicle_local_position.y, self.vehicle_local_position.z, 
                                      self.vehicle_local_position.heading])
