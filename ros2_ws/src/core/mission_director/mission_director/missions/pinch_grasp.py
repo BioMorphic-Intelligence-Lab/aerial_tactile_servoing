@@ -107,10 +107,20 @@ class PinchGraspMission(TactileMissionDirector):
             case "hover_takeoff":
                 if not self.got_ref and not self.sim:
                     self.set_new_ssim_ref(True)  # set the current tactip image as the SSIM reference
-                self.state_hover(duration_sec=2.0, next_state="go_to_object")
+                self.state_hover(duration_sec=2.0, next_state="go_above_object")
 
+            case "go_above_object":
+                # Behaviour: If there is a grasp object position on Mocap, go there and proceed. Else, stay in place and prepare for landing.
+                next_state = "release"
+                if self.grasp_object_pose == None:
+                    self.get_logger().info("No grasp object pose known. Proceeding to state release.")
+                    self.grasp_object_position = [self.vehicle_local_position.x, self.vehicle_local_position.y, self.vehicle_local_position.z, self.vehicle_local_position.heading]
+                else:
+                    self.grasp_object_position = [self.grasp_object_pose.position.x, self.grasp_object_pose.position.y, self.grasp_object_pose.position.z - 1.0]
+                    next_state = "descend_to_object"
+                self.state_move_uam_to_position(target_position=self.grasp_object_position, next_state=next_state)
 
-            case "go_to_object":
+            case "descend_to_object":
                 # Behaviour: If there is a grasp object position on Mocap, go there and proceed. Else, stay in place and prepare for landing.
                 next_state = "release"
                 if self.grasp_object_pose == None:

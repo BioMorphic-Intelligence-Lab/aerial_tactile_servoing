@@ -697,7 +697,7 @@ class UAMStateMachine(Node):
         # State transition
         if not self.offboard and self.fcu_on and self.flying:
             self.transition_to_state('emergency')
-        elif (error < 0.2) or self.input_state==1: # If error is small enough or input state is 1
+        elif (error < 0.05) or self.input_state==1: # If error is small enough or input state is 1
             self.transition_to_state(new_state=next_state)
 
     """ 
