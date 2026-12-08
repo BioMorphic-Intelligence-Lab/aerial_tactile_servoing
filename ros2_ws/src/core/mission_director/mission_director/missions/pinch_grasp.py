@@ -81,6 +81,9 @@ class PinchGraspMission(TactileMissionDirector):
         self.transport_speed = self.get_parameter('im.transport_speed').get_parameter_value().double_value
         self.transport_hover_time = self.get_parameter('im.transport_hover_time').get_parameter_value().double_value
 
+        self.pre_grasp_tip_z = np.mean([self.evaluate_P_BS(*self.pre_grasp_arm_position[3*i:3*i+3])[2, 3]
+                                        for i in range(len(self.pre_grasp_arm_position)//3)])
+
         self.pub_log_vcmd = self.create_publisher(TwistStamped, "/log/vcmd", 10)
         self.pub_log_force_target = self.create_publisher(Float64, "/log/force_target", 10)  # [N] ramped squeeze force target
 
@@ -113,7 +116,7 @@ class PinchGraspMission(TactileMissionDirector):
                     self.get_logger().info("No grasp object pose known. Proceeding to state release.")
                     self.grasp_object_position = [self.vehicle_local_position.x, self.vehicle_local_position.y, self.vehicle_local_position.z, self.vehicle_local_position.heading]
                 else:
-                    self.grasp_object_position = [self.grasp_object_pose.position.x, self.grasp_object_pose.position.y, self.grasp_object_pose.position.z-1.0]
+                    self.grasp_object_position = [self.grasp_object_pose.position.x, self.grasp_object_pose.position.y, self.grasp_object_pose.position.z - self.pre_grasp_tip_z]
                     next_state = "pre_grasp_config"
                 self.state_move_uam_to_position(target_position=self.grasp_object_position, next_state=next_state)
 
@@ -151,6 +154,10 @@ class PinchGraspMission(TactileMissionDirector):
                 #  lift      - climb lift_height above the grasp position
                 #  transport - fly to transport_position
                 #  hover     - hover there for transport_hover_time, then release
+                if self.rc_switch_flipped(8):  # left black switch: abort the grasp and raise the arms
+                    self.get_logger().info("Grasp aborted by RC switch")
+                    self.transition_to_state("release")
+                    return
                 c0, n0 = self.contact_line(0)
                 c1, n1 = self.contact_line(1)
                 contact_line = c1 - c0  # tip line, arm 0 -> arm 1

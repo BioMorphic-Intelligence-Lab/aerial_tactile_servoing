@@ -97,6 +97,10 @@ class PinchGraspMission(TactileMissionDirector):
                 #    opposite directions (dragging the faces by friction) to turn the object back to it. This closes the
                 #    loop on the effect of the misalignment, so the misalignment itself need not be known;
                 #  - force ramp: the squeeze force target rises only while the object holds its orientation.
+                if self.rc_switch_flipped(8):  # left black switch: abort the grasp and raise the arms for a manual takeover
+                    self.get_logger().info("Grasp aborted by RC switch")
+                    self.transition_to_state("release")
+                    return
                 c0, n0 = self.contact_line(0)
                 c1, n1 = self.contact_line(1)
                 contact_line = c1 - c0  # tip line, arm 0 -> arm 1

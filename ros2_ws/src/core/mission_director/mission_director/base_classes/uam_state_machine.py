@@ -13,6 +13,7 @@ from px4_msgs.msg import VehicleCommand
 from px4_msgs.msg import VehicleStatus
 from px4_msgs.msg import VehicleOdometry
 from px4_msgs.msg import VehicleLocalPosition
+from px4_msgs.msg import RcChannels
 
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 
@@ -58,6 +59,9 @@ class UAMStateMachine(Node):
         self.sub_vehicle_status = self.create_subscription(VehicleStatus, '/fmu/out/vehicle_status_v4', self.vehicle_status_callback, px4_qos_profile)
         self.sub_vehicle_odometry = self.create_subscription(VehicleOdometry, '/fmu/out/vehicle_odometry', self.vehicle_odometry_callback, px4_qos_profile)
         self.sub_vehicle_local_position = self.create_subscription(VehicleLocalPosition, '/fmu/out/vehicle_local_position_v1', self.vehicle_local_position_callback, px4_qos_profile)
+        self.sub_rc_channels = self.create_subscription(RcChannels, '/fmu/out/rc_channels', self.rc_callback, px4_qos_profile)
+        self.rc_channels_ = None  # latest normalized RC channel values (see ats_planner.py for the channel map)
+        self.rc_edges_ = set()    # channels flipped up (rising edge) during the current state, consumed by rc_switch_flipped
 
         # Manipulator interfaces
         self.task_pos_publishers_ = []
@@ -176,6 +180,7 @@ class UAMStateMachine(Node):
         self.get_logger().info(f"[TRANSITION] {self.FSM_state} -> {new_state}")
         self.FSM_state = new_state
         self.counter = 0
+        self.rc_edges_.clear()  # only switch flips made during the new state count
 
     def handle_state(self, state_number: int):
         self.publish_md_state(state_number)
@@ -273,6 +278,21 @@ class UAMStateMachine(Node):
     def vehicle_local_position_callback(self, msg: VehicleLocalPosition):
         self.vehicle_local_position = msg
     
+    def rc_callback(self, msg: RcChannels):
+        threshold = 0.5
+        if self.rc_channels_ is not None:
+            for ch, value in enumerate(msg.channels):
+                if self.rc_channels_[ch] <= threshold < value:
+                    self.rc_edges_.add(ch)
+        self.rc_channels_ = list(msg.channels)
+
+    def rc_switch_flipped(self, channel: int) -> bool:
+        """True once per flip of an RC switch up (rising edge) during the current state."""
+        if channel in self.rc_edges_:
+            self.rc_edges_.discard(channel)
+            return True
+        return False
+
     def servo_state_callback(self, msg: JointState):
         self.servo_state = msg
 
