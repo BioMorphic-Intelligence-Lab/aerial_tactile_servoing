@@ -63,10 +63,11 @@ class PinchGraspMission(TactileMissionDirector):
         self.phase_start_time = None
         self.lift_position = None   # [m] lift target, set when the lift starts
 
-        self.grasp_object_pose = PoseStamped().pose
-        self.grasp_object_pose.position.x = 1.0
-        self.grasp_object_pose.position.y = 1.0
-        self.grasp_object_pose.position.z = -0.1
+        self.grasp_object_pose = None
+        # self.grasp_object_pose = PoseStamped().pose
+        # self.grasp_object_pose.position.x = 1.0
+        # self.grasp_object_pose.position.y = 1.0
+        # self.grasp_object_pose.position.z = -0.1
 
         self.sub_grasp_object = self.create_subscription(PoseStamped, "/mocap/grasp_object/pose", self.grasp_object_callback, 1)
 

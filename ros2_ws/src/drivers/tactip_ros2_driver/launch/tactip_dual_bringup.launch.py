@@ -50,15 +50,15 @@ def _build(context, *args, **kwargs):
             output="screen",
             emulate_tty=True,
             parameters=[
-                {"sources": [0, 2]},
+                {"sources": [2, 0]},
                 {"dimensions": [8, 8]},
-                {"ssim_contact_thresholds": [0.8, 0.85]},
+                {"ssim_contact_thresholds": [0.85, 0.85]},
                 {"model_names": ["simple_cnn_B1", "simple_cnn_B2"]},
                 {"frequency": 0.},  # max publish rate [Hz]; 0 = every camera frame
                 {"fake_data": False},
                 {"verbose": False},
-                {"test_model_time": True},
-                {"backend": 'torch'}, # Set to 'torch' on pc
+                {"test_model_time": False},
+                {"backend": 'rknn'}, # Set to 'torch' on pc
                 {"zero_when_no_contact": True},
                 {"ssim_dims": [320, 240]},
             ],
