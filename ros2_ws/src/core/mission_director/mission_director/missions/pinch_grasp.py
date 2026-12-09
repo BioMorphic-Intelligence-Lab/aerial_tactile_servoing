@@ -119,7 +119,7 @@ class PinchGraspMission(TactileMissionDirector):
                     self.get_logger().info("No grasp object pose known. Proceeding to state release.")
                     self.grasp_object_position = [self.vehicle_local_position.x, self.vehicle_local_position.y, self.vehicle_local_position.z, self.vehicle_local_position.heading]
                 else:
-                    self.grasp_object_position = [self.grasp_object_pose.position.x, self.grasp_object_pose.position.y, self.grasp_object_pose.position.z - 1.5]
+                    self.grasp_object_position = [self.grasp_object_pose.position.x, self.grasp_object_pose.position.y, self.grasp_object_pose.position.z - 1.0]
                     next_state = "descend_to_object"
                 self.state_move_uam_to_position(target_position=self.grasp_object_position, next_state=next_state, speed=self.go_above_speed)
 
