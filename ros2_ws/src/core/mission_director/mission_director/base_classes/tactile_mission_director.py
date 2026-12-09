@@ -207,6 +207,11 @@ class TactileMissionDirector(UAMStateMachine):
         P_BC = P_BS @ P_SC
         return P_BC
 
+    def tip_midpoint_B(self, q) -> np.ndarray:
+        """Midpoint of the arm tips (sensor frame origins) in the body frame, for joint positions q (3 per arm)."""
+        n = len(q)//3
+        return np.mean([self.evaluate_P_BS(*q[3*i:3*i+3])[0:3, 3] for i in range(n)], axis=0)
+
     def evaluate_R_BS(self, q_1, q_2, q_3):
         R_BS = np.zeros((3,3))
         R_BS[0,0] = np.cos(q_2)

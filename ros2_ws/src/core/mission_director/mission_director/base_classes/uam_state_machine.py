@@ -14,6 +14,7 @@ from px4_msgs.msg import VehicleStatus
 from px4_msgs.msg import VehicleOdometry
 from px4_msgs.msg import VehicleLocalPosition
 from px4_msgs.msg import RcChannels
+from px4_msgs.msg import VehicleAttitude
 
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 
@@ -60,6 +61,7 @@ class UAMStateMachine(Node):
         self.sub_vehicle_odometry = self.create_subscription(VehicleOdometry, '/fmu/out/vehicle_odometry', self.vehicle_odometry_callback, px4_qos_profile)
         self.sub_vehicle_local_position = self.create_subscription(VehicleLocalPosition, '/fmu/out/vehicle_local_position_v1', self.vehicle_local_position_callback, px4_qos_profile)
         self.sub_rc_channels = self.create_subscription(RcChannels, '/fmu/out/rc_channels', self.rc_callback, px4_qos_profile)
+        self.sub_vehicle_attitude = self.create_subscription(VehicleAttitude, '/fmu/out/vehicle_attitude', self.vehicle_attitude_callback, px4_qos_profile)
         self.rc_channels_ = None  # latest normalized RC channel values (see ats_planner.py for the channel map)
         self.rc_edges_ = set()    # channels flipped up (rising edge) during the current state, consumed by rc_switch_flipped
 
@@ -111,6 +113,14 @@ class UAMStateMachine(Node):
         self.land_position = np.zeros(4)  # x, y, z, heading
         self.running_position = np.zeros(4)  # x, y, z, heading
         self.max_speed = 3.0 # Maximum platform speed for velocity setpoints
+        self.last_setpoint = None  # x, y, z, yaw of the last published position setpoint
+
+        # Low-passed roll and pitch [rad], for placing body-frame points (e.g. the arm tips) in the world. The vehicle tilts
+        # to move, so the raw attitude would couple the setpoints that use it to the position controller's own motion; the
+        # filter keeps only the steady tilt. None until the first attitude message (then R_WB assumes level flight).
+        self.tilt_filter_tau = 1.0  # [s]
+        self.tilt_filtered = None
+        self.last_attitude_timestamp = None
 
     def publish_offboard_position_mode(self):
         msg = OffboardControlMode()
@@ -140,6 +150,7 @@ class UAMStateMachine(Node):
         msg.position[2] = z_clipped
         msg.yaw = yaw
         msg.yawspeed=yawspeed
+        self.last_setpoint = np.array([x_clipped, y_clipped, z_clipped, yaw], dtype=float)
         msg.timestamp = int(self.get_clock().now().nanoseconds/1000)
         self.pub_vehicle_trajectory_setpoint.publish(msg)
 
@@ -277,6 +288,40 @@ class UAMStateMachine(Node):
 
     def vehicle_local_position_callback(self, msg: VehicleLocalPosition):
         self.vehicle_local_position = msg
+
+    def vehicle_attitude_callback(self, msg: VehicleAttitude):
+        w, x, y, z = msg.q  # body FRD -> world NED
+        tilt = np.array([np.arctan2(2.*(w*x + y*z), 1. - 2.*(x*x + y*y)),     # roll
+                         np.arcsin(np.clip(2.*(w*y - z*x), -1., 1.))])         # pitch
+        if self.tilt_filtered is None:
+            self.tilt_filtered = tilt
+        else:
+            dt = max(0., (msg.timestamp - self.last_attitude_timestamp) * 1e-6)
+            self.tilt_filtered += dt / (self.tilt_filter_tau + dt) * (tilt - self.tilt_filtered)
+        self.last_attitude_timestamp = msg.timestamp
+
+    def R_WB(self) -> np.ndarray:
+        """Rotation body (FRD) -> world (NED) from the low-passed roll and pitch and the current heading. Level
+        (heading only) until an attitude has been received, e.g. in dry tests."""
+        roll, pitch = (0., 0.) if self.tilt_filtered is None else self.tilt_filtered
+        yaw = self.vehicle_local_position.heading
+        cr, sr, cp, sp, cy, sy = np.cos(roll), np.sin(roll), np.cos(pitch), np.sin(pitch), np.cos(yaw), np.sin(yaw)
+        return np.array([[cy*cp, cy*sp*sr - sy*cr, cy*sp*cr + sy*sr],
+                         [sy*cp, sy*sp*sr + cy*cr, sy*sp*cr - cy*sr],
+                         [-sp,   cp*sr,            cp*cr]])
+
+    def _enter_uam_target(self):
+        """Start the vehicle setpoint of a state with a uam_target from the last published setpoint, so it is continuous
+        across states, or from the vehicle position if none was published yet."""
+        if self.last_setpoint is not None:
+            self.hover_position[0:3] = self.last_setpoint[0:3]
+
+    def _step_to_uam_target(self, uam_target, uam_speed: float):
+        """Step the vehicle setpoint (hover_position) towards uam_target at uam_speed [m/s]."""
+        error = np.asarray(uam_target, dtype=float)[0:3] - self.hover_position[0:3]
+        distance = np.linalg.norm(error)
+        step = uam_speed / self.frequency
+        self.hover_position[0:3] += error if distance <= step else error * step / distance
     
     def rc_callback(self, msg: RcChannels):
         threshold = 0.5
@@ -449,8 +494,13 @@ class UAMStateMachine(Node):
     Args:
         q (list): Target joint positions for the arms.
         next_state (str, optional): Next state to transition to after completion. Defaults to 'emergency'.
+        uam_target (list, optional): World position [x, y, z] (local NED) for the vehicle while the arms move. The vehicle
+            setpoint starts at the last published setpoint and moves towards it at uam_speed. None publishes no vehicle
+            setpoint (the flight controller holds the last one). Defaults to None.
+        uam_speed (float, optional): Speed of the vehicle setpoint towards uam_target [m/s]. Defaults to 0.1.
     """
-    def state_move_arms_joint_position(self, q_des: list, next_state='emergency', state_number :int=11): 
+    def state_move_arms_joint_position(self, q_des: list, next_state='emergency', state_number :int=11,
+                                       uam_target: list=None, uam_speed: float=0.1):
         self.handle_state(state_number=state_number)
 
         # Run once when the state is called for the first time.
@@ -459,6 +509,8 @@ class UAMStateMachine(Node):
             self.hover_position[1] = self.vehicle_local_position.y
             self.hover_position[2] = self.vehicle_local_position.z
             self.hover_position[3] = self.vehicle_local_position.heading
+            if uam_target is not None:
+                self._enter_uam_target()
             self.get_logger().info(f'[{state_number}] Hovering at altitude: {self.hover_position[2]:.2f} m while moving arms to states {q_des} in mode joint position')
             self.first_state_loop = False
 
@@ -467,6 +519,10 @@ class UAMStateMachine(Node):
         for i in range(self.n_arms):
             self.publish_joint_pos(arm_index=i, q_des=q_des[i*3:i*3+3])
             error = max(error, max(abs(np.array(q_des[i*dof : (i+1)*dof]) - np.array(self.servo_state.position[i*dof : (i+1)*dof]))))
+
+        if uam_target is not None:
+            self._step_to_uam_target(uam_target, uam_speed)
+            self.publish_trajectory_position_setpoint(*self.hover_position)
         
         self.get_logger().info(f"[{state_number}] q_des: {q_des}, servo_state: {self.servo_state.position} Total position error = {error} tolerance: {self.tolerance}", throttle_duration_sec=5.)
 
@@ -625,13 +681,15 @@ class UAMStateMachine(Node):
         v_xy (list): Body x/y end-effector velocities [vx0, vy0, vx1, vy1, ...]. Length 2*n_arms.
         phi_des (list, optional): Sensor-axis angle about body x per arm [rad]. None (or NaN entries) holds the
             orientation the arm has when the state is entered. Defaults to None.
-        compensate_z (bool, optional): Move the drone vertically with the mean end-effector body z velocity so
-            the end effectors stay level in the world. Defaults to False.
+        uam_target (list, optional): World position [x, y, z] (local NED) for the vehicle while the arms move, e.g. one
+            that keeps the end effectors at a world point. The vehicle setpoint starts at the last published setpoint
+            and moves towards it at uam_speed. None holds the position the state was entered at. Defaults to None.
+        uam_speed (float, optional): Speed of the vehicle setpoint towards uam_target [m/s]. Defaults to 0.1.
         transition (bool, optional): Set to True to transition to the next state. Default False.
         next_state (str, optional): Next state to transition to after completion. Defaults to 'emergency'.
         state_number (int, optional): Manually specified state number. Defaults to 16.
     """
-    def state_move_arms_task_velocity_orientation(self, v_xy: list, phi_des: list=None, compensate_z: bool=False,
+    def state_move_arms_task_velocity_orientation(self, v_xy: list, phi_des: list=None, uam_target: list=None, uam_speed: float=0.1,
                                                   transition: bool=False, next_state: str='emergency', state_number: int=16):
         self.handle_state(state_number=state_number)
 
@@ -646,8 +704,10 @@ class UAMStateMachine(Node):
             self.hover_position[1] = self.vehicle_local_position.y
             self.hover_position[2] = self.vehicle_local_position.z
             self.hover_position[3] = self.vehicle_local_position.heading
+            if uam_target is not None:
+                self._enter_uam_target()
             self.get_logger().info(f'[{state_number}] Hovering at altitude: {self.hover_position[2]:.2f} m while moving arms at body xy speed {v_xy}, '
-                                   f'orientation {"hold" if phi_des is None else phi_des}, z compensation {compensate_z}')
+                                   f'orientation {"hold" if phi_des is None else phi_des}, vehicle target {"hold" if uam_target is None else np.round(uam_target, 3)}')
             self.first_state_loop = False
 
         for i in range(self.n_arms):
@@ -658,9 +718,8 @@ class UAMStateMachine(Node):
             msg.header.stamp = self.get_clock().now().to_msg()
             self.task_vel_orientation_publishers_[i].publish(msg)
 
-        if compensate_z and all(v is not None for v in self.arm_task_velocities_):
-            v_ez = np.mean([v[2] for v in self.arm_task_velocities_])
-            self.hover_position[2] -= v_ez / self.frequency
+        if uam_target is not None:
+            self._step_to_uam_target(uam_target, uam_speed)
         self.publish_trajectory_position_setpoint(*self.hover_position)
 
         # State transition

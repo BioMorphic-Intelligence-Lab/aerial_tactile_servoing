@@ -86,7 +86,7 @@ class PinchGraspMission(TactileMissionDirector):
                 v0 = 0.0 if self.tactip_contact_[0] else -self.approach_speed
                 v1 = 0.0 if self.tactip_contact_[1] else self.approach_speed
                 self.state_move_arms_task_velocity_orientation(v_xy=[0.0, v0, 0.0, v1], phi_des=self.approach_phi,
-                                                               compensate_z=False, transition=transition, next_state=next_state, state_number=25)
+                                                               transition=transition, next_state=next_state, state_number=25)
 
             case "control_grasp":
                 # Squeeze along the object's face normal, with equal and opposite velocities, so the contact forces are

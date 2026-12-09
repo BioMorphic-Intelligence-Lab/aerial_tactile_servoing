@@ -2,7 +2,7 @@ import datetime
 import numpy as np
 
 
-from geometry_msgs.msg import TwistStamped, PoseStamped
+from geometry_msgs.msg import TwistStamped, PoseStamped, PointStamped
 from std_msgs.msg import Float64
 from mission_director.base_classes.tactile_mission_director import TactileMissionDirector, run_mission
 
@@ -36,7 +36,6 @@ class PinchGraspMission(TactileMissionDirector):
         self.squeeze_force_ref = 4.0  # [N] final squeeze force the force target ramps up to
         self.approach_speed = 0.05   # [m/s] speed of each tip towards the object during the approach
         self.approach_phi = [-np.pi/2, np.pi/2]  # [rad] sensor-axis angle about body x per arm during the approach
-        self.approach_compensate_z = True  # move the drone with the arms' body z drift during the approach
         self.go_above_speed = 0.3   # [m/s] vehicle setpoint speed flying to above the object
         self.descend_speed = 0.1    # [m/s] vehicle setpoint speed descending onto the object
         self.go_home_speed = 0.3    # [m/s] vehicle setpoint speed flying back home
@@ -85,11 +84,11 @@ class PinchGraspMission(TactileMissionDirector):
         self.transport_speed = self.get_parameter('im.transport_speed').get_parameter_value().double_value
         self.transport_hover_time = self.get_parameter('im.transport_hover_time').get_parameter_value().double_value
 
-        self.pre_grasp_tip_z = np.mean([self.evaluate_P_BS(*self.pre_grasp_arm_position[3*i:3*i+3])[2, 3]
-                                        for i in range(len(self.pre_grasp_arm_position)//3)])
+        self.pre_grasp_tip_midpoint_B = self.tip_midpoint_B(self.pre_grasp_arm_position)  # [m] tip midpoint in the pre-grasp pose, body frame
 
         self.pub_log_vcmd = self.create_publisher(TwistStamped, "/log/vcmd", 10)
         self.pub_log_force_target = self.create_publisher(Float64, "/log/force_target", 10)  # [N] ramped squeeze force target
+        self.pub_log_tip_error = self.create_publisher(PointStamped, "/log/tip_error", 10)  # [m] grasp point minus tip midpoint, body axes
 
         self.get_logger().info('Tactile Pinch Grasping mission initialized.')
 
@@ -130,12 +129,18 @@ class PinchGraspMission(TactileMissionDirector):
                     self.get_logger().info("No grasp object pose known. Proceeding to state release.")
                     self.grasp_object_position = [self.vehicle_local_position.x, self.vehicle_local_position.y, self.vehicle_local_position.z, self.vehicle_local_position.heading]
                 else:
-                    self.grasp_object_position = [self.grasp_object_pose.position.x, self.grasp_object_pose.position.y, self.grasp_object_pose.position.z - self.pre_grasp_tip_z]
+                    # Put the tip midpoint of the pre-grasp pose on the object, with the vehicle's actual tilt and heading
+                    self.grasp_object_position = list(self.grasp_point() - self.R_WB() @ self.pre_grasp_tip_B)
+                    self.publish_tip_error(self.pre_grasp_tip_midpoint_B)
                     next_state = "pre_grasp_config"
                 self.state_move_uam_to_position(target_position=self.grasp_object_position, next_state=next_state, speed=self.descend_speed)
 
             case "pre_grasp_config":
-                self.state_move_arms_joint_position(q_des=self.pre_grasp_arm_position, next_state="approach_grasp", state_number=24)
+                # Hold the tips' target on the object while the arms move
+                self.publish_tip_error(self.pre_grasp_tip_B)
+                self.state_move_arms_joint_position(q_des=self.pre_grasp_arm_position, next_state="approach_grasp", state_number=24,
+                                                    uam_target=self.grasp_point() - self.R_WB() @ self.pre_grasp_tip_B,
+                                                    uam_speed=self.descend_speed)
 
             case "approach_grasp":
                 # Straight-line approach along body y, holding the end effectors horizontal (body z is free). An arm stops
@@ -151,8 +156,16 @@ class PinchGraspMission(TactileMissionDirector):
                     transition = True
                 v0 = 0.0 if self.tactip_contact_[0] else -self.approach_speed
                 v1 = 0.0 if self.tactip_contact_[1] else self.approach_speed
+                # Keep the live tip midpoint on the object in body x and z (this also follows the tips' body z drift as
+                # they close). Body y stays at the pre-grasp midpoint: once one tip stops on contact the live midpoint
+                # shifts in y, and following it would push the vehicle sideways against the touching tip.
+                p_tip_B = self.live_tip_midpoint_B() # Tip midpoint in body frame
+                self.publish_tip_error(p_tip_B) # Log
+                p_tip_B[1] = self.pre_grasp_tip_B[1]
                 self.state_move_arms_task_velocity_orientation(v_xy=[0.0, v0, 0.0, v1], phi_des=self.approach_phi,
-                                                               compensate_z=self.approach_compensate_z, transition=transition, next_state=next_state, state_number=25)
+                                                               uam_target=self.grasp_point() - self.R_WB() @ p_tip_B,
+                                                               uam_speed=self.descend_speed,
+                                                               transition=transition, next_state=next_state, state_number=25)
 
             case "control_grasp":
                 # Squeeze along the object's face normal, with equal and opposite velocities, so the contact forces are
@@ -288,6 +301,32 @@ class PinchGraspMission(TactileMissionDirector):
         self.get_logger().info(f"[30] Transport phase {self.transport_phase} -> {phase}")
         self.transport_phase = phase
         self.phase_start_time = datetime.datetime.now()
+
+    def grasp_point(self) -> np.ndarray:
+        """Grasp point (local NED): the object position latched from mocap."""
+        p = self.grasp_object_pose.position
+        return np.array([p.x, p.y, p.z])
+
+    def live_tip_midpoint_B(self) -> np.ndarray:
+        """Tip midpoint in the body frame from the measured joint positions; the pre-grasp one until those arrive."""
+        q = self.servo_state.position
+        if len(q) < 3*self.n_arms:
+            return self.pre_grasp_tip_B.copy()
+        return self.tip_midpoint_B(q[0:3*self.n_arms])
+
+    def publish_tip_error(self, p_tip_B):
+        """Log where the grasp point is relative to the tip midpoint p_tip_B, in body axes, with the vehicle's actual
+        position: the miss to expect if the tips closed now."""
+        if self.grasp_object_pose is None:
+            return
+        p_vehicle = np.array([self.vehicle_local_position.x, self.vehicle_local_position.y, self.vehicle_local_position.z])
+        R_WB = self.R_WB()
+        e_B = R_WB.T @ (self.grasp_point() - p_vehicle) - np.asarray(p_tip_B, dtype=float)
+        msg = PointStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = "body"
+        msg.point.x, msg.point.y, msg.point.z = float(e_B[0]), float(e_B[1]), float(e_B[2])
+        self.pub_log_tip_error.publish(msg)
 
     def contact_line(self, arm):
         """Grasp line of an arm in contact: contact point and inward unit normal, in body frame."""
