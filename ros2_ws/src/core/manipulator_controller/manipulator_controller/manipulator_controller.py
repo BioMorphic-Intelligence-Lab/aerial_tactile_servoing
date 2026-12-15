@@ -7,6 +7,8 @@ from sensor_msgs.msg import JointState
 from geometry_msgs.msg import PointStamped, TwistStamped
 import itertools
 
+Q_SET_MAX_LEAD = 0.01  # [rad] how far the integrated velocity setpoint may lead the measured joint position (velocity mode)
+
 
 def _ang_diff(a, b):
     """Signed smallest angle (a - b), wrapped to (-pi, pi]."""
@@ -33,7 +35,10 @@ class ManipulatorController(Node):
               servo_mode = 'velocity' (servos run their internal velocity loop):
                 q_cmd    -> PD law qdot = kp*(q_cmd - q) - kd*qdot, zeroed within
                             `tolerance`, published on JointState.velocity
-                qdot_cmd -> passed straight through on JointState.velocity
+                qdot_cmd -> feedforward plus kp*(q_set - q), with q_set += qdot*dt
+                            kept within Q_SET_MAX_LEAD of the measured pose, so
+                            velocities below the servo resolution still add up to
+                            motion; published on JointState.velocity
               servo_mode = 'position' (servos run their internal position loop):
                 q_cmd    -> published straight through on JointState.position
                 qdot_cmd -> integrated into a moving setpoint q_set += qdot*dt
@@ -299,7 +304,7 @@ class Arm:
         self.q_cmd = None
         self.qdot_present = None
         self.qdot_cmd = None
-        self.q_set = None  # integrated position setpoint for velocity commands in position mode
+        self.q_set = None  # integrated position setpoint for velocity commands (both servo modes)
         self.vo_cmd = None  # (vx, vy, phi_des) for the orientation-holding task velocity mode
         self.k_phi = arm_params['k_phi']
 
@@ -361,8 +366,19 @@ class Arm:
                 if np.sqrt(error) <= tol:
                     qdot_cmd = [0.0 for _ in self.q_cmd]  # stop within epsilon
                 return qdot_cmd
-            elif self.qdot_cmd is not None:  # velocity intent -> passthrough
-                return list(self.qdot_cmd)
+            elif self.qdot_cmd is not None:  # velocity intent -> feedforward + correction on the integrated setpoint
+                # The servos resolve velocity in steps (0.024 rad/s at the horn) and drop anything below one, so a slow
+                # command alone may never move a joint. Integrating it into q_set and closing the loop on that lets
+                # small commands add up. q_set may lead the measured pose by at most Q_SET_MAX_LEAD: a blocked joint
+                # (a tip pressing on an object) must not wind it up into extra push.
+                if self.q_set is None:
+                    self.q_set = list(self.q_present)  # seed from the measured pose
+                qdot_out = []
+                for i in range(len(self.q_set)):
+                    self.q_set[i] += self.qdot_cmd[i] * dt
+                    self.q_set[i] = min(max(self.q_set[i], self.q_present[i] - Q_SET_MAX_LEAD), self.q_present[i] + Q_SET_MAX_LEAD)
+                    qdot_out.append(self.qdot_cmd[i] + kp*(self.q_set[i] - self.q_present[i]))
+                return qdot_out
             else:  # no command yet -> stop
                 return [0.0, 0.0, 0.0]
         else:  # position mode

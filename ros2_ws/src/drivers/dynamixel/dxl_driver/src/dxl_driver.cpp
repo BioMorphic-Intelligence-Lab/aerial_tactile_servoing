@@ -865,7 +865,8 @@ double DXLDriver::vel_int2rad(uint8_t id, int32_t velocity_ticks)
 int32_t DXLDriver::vel_rad2int(uint8_t id, double velocity_rads)
 {
     int i = id2index_[id];
-    return static_cast<int32_t>(servodata_[i].direction * velocity_rads / RAD_PER_SECOND_PER_TICK * servodata_[id2index_[id]].gear_ratio);
+    // Round, not truncate: truncation drops every command below one tick and loses up to a tick on all others
+    return static_cast<int32_t>(std::lround(servodata_[i].direction * velocity_rads / RAD_PER_SECOND_PER_TICK * servodata_[id2index_[id]].gear_ratio));
 }
 
 double DXLDriver::cur_int2amp(int16_t current_ticks)

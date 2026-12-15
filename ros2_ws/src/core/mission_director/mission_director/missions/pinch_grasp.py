@@ -33,7 +33,7 @@ class PinchGraspMission(TactileMissionDirector):
 
         # Make into parameters
         self.kp_force = 0.02        # [m/s/N] squeeze speed per newton of force error (mean of both tips)
-        self.squeeze_force_ref = 4.0  # [N] final squeeze force the force target ramps up to
+        self.squeeze_force_ref = 5.0  # [N] final squeeze force the force target ramps up to
         self.approach_speed = 0.05   # [m/s] speed of each tip towards the object during the approach
         self.approach_phi = [-np.pi/2, np.pi/2]  # [rad] sensor-axis angle about body x per arm during the approach
         self.go_above_speed = 0.3   # [m/s] vehicle setpoint speed flying to above the object
@@ -44,9 +44,11 @@ class PinchGraspMission(TactileMissionDirector):
         self.contact_loss_time = 0.2  # [s] how long either tip may report no contact before releasing
 
         # Object orientation hold during the squeeze: opposite tangential tip motion turns the object back to the
-        # face normal latched when the grasp first loaded
-        self.k_rot = 4.0            # [1/s] commanded object rotation rate per rad of orientation error
+        # face normal latched when the grasp first loaded. Only active once the object is lifted: on the support, its
+        # friction holds the object while the tips wind up a tangential offset, which it then releases in one snap.
+        self.k_rot = 2.5            # [1/s] commanded object rotation rate per rad of orientation error
         self.v_rot_max = 0.02       # [m/s] maximum tangential tip speed of the orientation hold
+        self.rot_deadband = np.deg2rad(5.0)  # [rad] no orientation correction below this error
 
         # Squeeze loading: the force target ramps up from the force at first contact, and only while the object holds its
         # orientation, so the rotation disturbance (which grows with the squeeze force) builds no faster than the
@@ -54,6 +56,12 @@ class PinchGraspMission(TactileMissionDirector):
         self.force_ramp_rate = 1.0  # [N/s] rate at which the force target rises
         self.ramp_gate = np.deg2rad(10.0)  # [rad] the force ramp pauses while the orientation error exceeds this
         self.grasp_load_timeout = 30.0  # [s] release if the grasp is not loaded (ready to lift) within this time
+
+        # Lift gate: the grasp counts as loaded once the measured forces reach the squeeze force (mean, and each tip at
+        # least half of it) with the object steady (rotation below settle_angle), uninterrupted for settle_time
+        self.settle_angle = np.deg2rad(5.0)  # [rad]
+        self.settle_time = 1.0      # [s]
+        self.settled_since = None   # time the grasp became loaded and steady; None while it is not
 
         self.grasp_n = None         # squeeze direction: inward normal of arm 0 on the object (unit)
         self.grasp_n_ref = None     # face normal latched when both tips first loaded: orientation to hold
@@ -174,10 +182,12 @@ class PinchGraspMission(TactileMissionDirector):
                 # So, from the moment both tips are loaded (the latch):
                 #  - orientation hold: the face normal at the latch is the reference, and the tips move tangentially in
                 #    opposite directions (dragging the faces by friction) to turn the object back to it. This closes the
-                #    loop on the effect of the misalignment, so the misalignment itself need not be known;
+                #    loop on the effect of the misalignment, so the misalignment itself need not be known. Active from the
+                #    lift on only: on the support the object sticks, and the hold winds up and then snaps it over;
                 #  - force ramp: the squeeze force target rises only while the object holds its orientation.
                 # The grasp control runs unchanged through the transport phases (one state, so the latch is never reset):
-                #  hold      - vehicle holds position until the grasp is loaded and grasp_hold_time has passed
+                #  hold      - vehicle holds position until grasp_hold_time has passed and the measured forces have been
+                #              loaded with the object steady for settle_time
                 #  lift      - climb lift_height above the grasp position
                 #  transport - fly to transport_position
                 #  hover     - hover there for transport_hover_time, then release
@@ -202,6 +212,7 @@ class PinchGraspMission(TactileMissionDirector):
                     self.grasp_h = contact_distance/2.
                     self.transport_phase = "hold"
                     self.phase_start_time = datetime.datetime.now()
+                    self.settled_since = None
                     self.get_logger().info(f"[30] Latched object normal {np.round(n, 2)}, contact gap {self.grasp_h*2000:.1f} mm, "
                                             f"force target {self.force_target:.2f} N")
 
@@ -225,7 +236,8 @@ class PinchGraspMission(TactileMissionDirector):
 
                 # Orientation hold: tangential tip velocities that turn the object at omega about its centre, if the faces
                 # stick to the tips (slip or rolling only lowers the effect, never its sign). Needs normal force for friction.
-                if rot_angle > 1e-6:
+                # Off while the object rests on its support (hold phase), and within the deadband.
+                if self.transport_phase != "hold" and rot_angle > self.rot_deadband:
                     axis = np.cross(self.grasp_n, self.grasp_n_ref)  # turns the current normal onto the latched one
                     omega = self.k_rot * rot_angle * axis/np.linalg.norm(axis)
                     v_rot = np.cross(omega, -self.grasp_h*self.grasp_n)  # arm 0; arm 1 moves the opposite way
@@ -242,7 +254,16 @@ class PinchGraspMission(TactileMissionDirector):
                 transition = False
                 uam_target, uam_speed = None, self.lift_speed
                 if self.transport_phase == "hold":
-                    loaded = self.force_target >= self.squeeze_force_ref and not ramp_paused
+                    settled = (self.force_target >= self.squeeze_force_ref
+                               and mean_squeeze_force >= self.squeeze_force_ref
+                               and min(f0.z, f1.z) >= self.squeeze_force_ref/2.
+                               and rot_angle < self.settle_angle)
+                    if not settled:
+                        self.settled_since = None
+                    elif self.settled_since is None:
+                        self.settled_since = datetime.datetime.now()
+                    loaded = self.settled_since is not None and \
+                        (datetime.datetime.now() - self.settled_since).total_seconds() >= self.settle_time
                     if phase_elapsed > self.grasp_hold_time and loaded:
                         self.lift_position = self.hover_position[0:3] + np.array([0.0, 0.0, -abs(self.lift_height)])  # NED: up is -z
                         self.set_transport_phase("lift")
