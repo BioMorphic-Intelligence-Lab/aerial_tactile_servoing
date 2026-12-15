@@ -30,16 +30,16 @@ def generate_launch_description():
         output='screen',
         emulate_tty=True, # Directs python print statements to the terminal
         parameters=[
-            {'sources': [4]},
+            {'sources': [5]},
             {'dimensions': [8]},
             {'ssim_contact_thresholds': [0.8]},
             {'model_names': ['simple_cnn_B2']},
             {'frequency': 0.},  # max publish rate [Hz]; 0 = every camera frame
             {'fake_data': False},
             {'verbose': True},
-            {'test_model_time': False},
-            {'backend', 'torch'},
-            {'zero_when_no_contact': True},
+            {'test_model_time': True},
+            {'backend': 'torch'},
+            {'zero_when_no_contact': False},
             {'ssim_dims': [320, 240]},
         ],
         arguments=['--ros-args', '--log-level', 'info']

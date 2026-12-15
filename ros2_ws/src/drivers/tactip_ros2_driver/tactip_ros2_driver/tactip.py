@@ -121,7 +121,7 @@ class TacTip:
         # largely brightness-invariant, but a fixed exposure also fixes exposure *time*, which
         # avoids motion blur and frame-rate variation from auto-exposure hunting under vibration.
         if self.sensor_params.get('exposure') is not None:
-            self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)  # 1 = manual (V4L2), 3 = auto
+            self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 3)  # 1 = manual (V4L2), 3 = auto
             self.cam.set(cv2.CAP_PROP_EXPOSURE, float(self.sensor_params['exposure']))
 
         # Give V4L2 time to initialize video stream buffers
