@@ -130,16 +130,16 @@ class PinchGraspMission(TactileMissionDirector):
                     self.grasp_object_position = [self.vehicle_local_position.x, self.vehicle_local_position.y, self.vehicle_local_position.z, self.vehicle_local_position.heading]
                 else:
                     # Put the tip midpoint of the pre-grasp pose on the object, with the vehicle's actual tilt and heading
-                    self.grasp_object_position = list(self.grasp_point() - self.R_WB() @ self.pre_grasp_tip_B)
+                    self.grasp_object_position = list(self.grasp_point() - self.R_WB() @ self.pre_grasp_tip_midpoint_B)
                     self.publish_tip_error(self.pre_grasp_tip_midpoint_B)
                     next_state = "pre_grasp_config"
                 self.state_move_uam_to_position(target_position=self.grasp_object_position, next_state=next_state, speed=self.descend_speed)
 
             case "pre_grasp_config":
                 # Hold the tips' target on the object while the arms move
-                self.publish_tip_error(self.pre_grasp_tip_B)
+                self.publish_tip_error(self.pre_grasp_tip_midpoint_B)
                 self.state_move_arms_joint_position(q_des=self.pre_grasp_arm_position, next_state="approach_grasp", state_number=24,
-                                                    uam_target=self.grasp_point() - self.R_WB() @ self.pre_grasp_tip_B,
+                                                    uam_target=self.grasp_point() - self.R_WB() @ self.pre_grasp_tip_midpoint_B,
                                                     uam_speed=self.descend_speed)
 
             case "approach_grasp":
@@ -161,7 +161,7 @@ class PinchGraspMission(TactileMissionDirector):
                 # shifts in y, and following it would push the vehicle sideways against the touching tip.
                 p_tip_B = self.live_tip_midpoint_B() # Tip midpoint in body frame
                 self.publish_tip_error(p_tip_B) # Log
-                p_tip_B[1] = self.pre_grasp_tip_B[1]
+                p_tip_B[1] = self.pre_grasp_tip_midpoint_B[1]
                 self.state_move_arms_task_velocity_orientation(v_xy=[0.0, v0, 0.0, v1], phi_des=self.approach_phi,
                                                                uam_target=self.grasp_point() - self.R_WB() @ p_tip_B,
                                                                uam_speed=self.descend_speed,
@@ -311,7 +311,7 @@ class PinchGraspMission(TactileMissionDirector):
         """Tip midpoint in the body frame from the measured joint positions; the pre-grasp one until those arrive."""
         q = self.servo_state.position
         if len(q) < 3*self.n_arms:
-            return self.pre_grasp_tip_B.copy()
+            return self.pre_grasp_tip_midpoint_B.copy()
         return self.tip_midpoint_B(q[0:3*self.n_arms])
 
     def publish_tip_error(self, p_tip_B):
