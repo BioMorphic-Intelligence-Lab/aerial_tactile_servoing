@@ -617,9 +617,11 @@ class UAMStateMachine(Node):
         uam_target (list, optional): World position [x, y, z] (local NED) to fly to while the arms move. The vehicle
             setpoint moves towards it at uam_speed. None holds the position the state was entered at. Defaults to None.
         uam_speed (float, optional): Speed of the vehicle setpoint towards uam_target [m/s]. Defaults to 0.1.
+        keep_setpoint (bool, optional): Start from the last published vehicle setpoint instead of the vehicle position at
+            entry, so the setpoint is continuous across states. Defaults to False.
     """
     def state_move_arms_task_velocity(self, pdot_des: list, transition: bool=False, next_state: str='emergency', state_number :int=14,
-                                      uam_target: list=None, uam_speed: float=0.1):
+                                      uam_target: list=None, uam_speed: float=0.1, keep_setpoint: bool=False):
         self.handle_state(state_number=state_number)
 
         if len(pdot_des) != self.n_arms*3:
@@ -633,6 +635,8 @@ class UAMStateMachine(Node):
             self.hover_position[1] = self.vehicle_local_position.y
             self.hover_position[2] = self.vehicle_local_position.z
             self.hover_position[3] = self.vehicle_local_position.heading
+            if keep_setpoint:
+                self._enter_uam_target()
             self.get_logger().info(f'[{state_number}] Hovering at altitude: {self.hover_position[2]:.2f} m while moving arms to at speed {pdot_des} in mode task velocity')
             self.first_state_loop = False
 

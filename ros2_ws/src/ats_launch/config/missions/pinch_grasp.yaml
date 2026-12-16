@@ -30,7 +30,7 @@
       pre_grasp_arm_position: [2.4, 0.0, 2.3, -2.4, 0.0, -2.3]
       land_arm_position: [1.57, 0.0, -1.57, -1.57, 0.0, 1.57]            # [rad]
       # --- Transport while grasping (control_grasp phases: hold -> lift -> transport -> hover -> release)
-      grasp_hold_time: 5.0                # [s] min time holding the loaded grasp before lifting
+      grasp_hold_time: 1.0                # [s] min time in control_grasp before lifting
       lift_height: 0.5                    # [m] climb above the grasp position
       lift_speed: 0.1                     # [m/s]
       transport_position: [-1.0, 0.0, -1.5]  # [m] x, y, z PX4 local frame (NED, z negative up) -- SET BEFORE FLIGHT, within position_clip of home
